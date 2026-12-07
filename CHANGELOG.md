@@ -4,6 +4,40 @@
 
 ---
 
+## [0.0.5] - 2026-12-07
+
+本轮集中修复 Servlet / WebSocket 容器的协议一致性与线程模型问题：multipart 表单字段与 `Part` 语义、异步完成与超时、响应头与缓冲重置、路由优先级、WebSocket 回调线程。全仓 **149 个自动化测试全绿**（5 模块，0 失败 / 0 跳过），**无破坏性 API 变更**。
+
+### 变更
+
+- **WebSocket 端点回调改为工作线程串行执行**：`onOpen` / `onMessage`（Whole/Partial）/ `onPong` / `onError` / `onClose` 之前直接运行在 Netty 事件循环线程上，回调里任何阻塞操作（JDBC、Redis、文件 IO）都会卡住该连接的 I/O 线程，并波及同一 EventLoop 上的其他连接。现通过新增的 `SerialExecutor` 把回调投递到 `Dispatchers.IO` 工作线程执行，同时保证**同一会话内严格按提交顺序**（`onOpen` 先于首条消息、`onClose` 排在已入队消息之后）；跨会话互不阻塞。新增回归用例 `endpoint callbacks run off the event loop and keep message order`（断言回调线程名不含 `EventLoop` 且 20 条消息保序）。
+
+### 修复
+
+- **multipart 表单字段未作为 `Part` 暴露**：`getParts()` / `getPart(name)` 之前只返回文件字段，普通文本字段仅并入请求参数，导致 Spring MVC 的 `@RequestPart("text")` 一律抛 `MissingServletRequestPartException`（接口表现为 400 `Required part 'xxx' is not present.`）。现按 Jakarta Servlet 规范把表单字段包装为新增的 `FormFieldPart`（`getSubmittedFileName()` 返回 `null`、内容可读、`write()` 可落盘）与其他 part 一并返回；`getParameter()` / `getParameterMap()` 行为保持不变。新增回归用例 `multipart form field is exposed as Part`。
+- **异步完成后响应被写两次**：`handle()` 依据 `isAsyncStarted` 判断是否写响应，而 `AsyncContextImpl.complete()` 已写过并把 `asyncContext` 置空。现改用不可逆的 `_asyncEverStarted` 判据，并把 `complete()` 的幂等守卫改为 `AtomicBoolean.compareAndSet`；同步完成、后台完成、超时三条路径都只写一次、只收尾一次。
+- **未捕获 `Error` 导致连接悬挂**：`handle()` 由 `catch (Exception)` 改为 `catch (Throwable)`，收尾（`requestDestroyed` / `body.abandon()` / 在途计数递减）移入 `finally`，保证异常路径也释放资源。
+- **`AsyncContext.setTimeout()` 不重排定时器**：`setTimeout` 现在取消旧任务并按新值重新调度；`timeout <= 0`（规范=不超时）只撤销不登记，`getTimeout()` 与实际计时一致。
+- **响应 `Content-Length` 与实际字节数不符**：缓冲输出一律以实际字节数覆盖，并在不符时记录告警、强制 `Connection: close`，避免客户端按错误长度读取造成响应串包；HEAD 请求保持原语义不校验。
+- **`reset()` / `resetBuffer()` / `sendError()` 不丢弃 writer 的字符缓冲**：新增 `discardBufferedChars()`，被丢弃的内容不会在错误页或 `forward` 目标响应前被追加输出。
+- **`flushBuffer()` 不检查 `committed`**：`sendError` / `sendRedirect` 之后调用 `flush()` 不再提前写出响应头。
+- **响应头缺少 charset**：发送前把 `setCharacterEncoding` 的值追加进 `Content-Type`（已包含 `charset=` 时不重复），修复中文乱码。
+- **`sendRedirect` 未把相对路径转绝对 URL**：按规范用 scheme/serverName/serverPort/contextPath 补全；`http://`、`https://`、`//` 开头原样保留。
+- **multipart 表单字段依赖调用顺序**：`getParameter()` 现在也会触发 multipart 解析并合并表单字段，无论先调 `getParameter` 还是 `getParts` 结果一致，body 只读一次。
+- **路由使用解码后的路径**：改用 `rawPath()` 路由，`%3B` / `%2F` 不再被误当路径参数或分段符；`getRequestURI()` 返回编码形态，`servletPath` / `pathInfo` 按规范解码后暴露。
+- **默认映射 `/` 抢在 `/*` 前面**：`matchServlet` 的精确匹配阶段排除 `"/"`、`*.ext`、`prefix/*`，`"/"` 只在默认映射阶段参与，恢复规范优先级。
+- **WebSocket 升级绕过安全约束**：升级前执行 BASIC 认证与声明式约束校验（拒绝时 401/403）；`/*` 上的 Filter 仍不参与握手（KDoc 已注明取舍）。
+- **`forward` / async dispatch 目标带 query 时 404**：分发前拆分路径与 query，只用路径路由，query 回填 `_dispatchUri` 供参数解析使用。
+- **`getInputStream()` / `getReader()` 无互斥与缓存**：二者互斥（混用抛 `IllegalStateException`），重复调用返回同一实例。
+- **`setCharacterEncoding` 在参数已解析后抛异常**：改为静默忽略（规范只要求无效果）。
+- **`parameters` / `parts` 缓存并发不安全**：加锁 + `@Volatile` + 双重检查，保证多线程下只解析一次。
+- **`Part.write()` 忽略 `MultipartConfig.location`**：相对路径解析到该目录，拒绝绝对路径与 `..`；`cleanupMultipart()` 在请求结束时清理 multipart 临时文件。
+- **`getServerName()` / `getServerPort()` 解析 IPv6 Host 错误**：支持 `[v6]:port` / `host:port` / 无端口三种形态。
+- **`getDateHeader` 只支持 RFC 1123**：现在支持 RFC 1123（含单位数日期）/ RFC 850 / asctime 三种 HTTP-date。
+- 新增 6 条回归用例覆盖上述行为（`multipart parameter is available before getParts is called`、`async complete writes the response exactly once`、`mismatched content length does not poison the connection`、`resetBuffer discards writer buffered characters`、`response charset is written into content type`、`forward target with query string keeps parameters`），并同步更新 `sendRedirect` / form login 的断言为绝对 URL。全仓 **148 个用例全绿**，无破坏性 API 变更。
+
+---
+
 ## [0.0.4] - 2026-11-21
 
 维护与示例增强：**Server 响应头 / 版本元数据**、**弃用 API 全量迁移**（编译零 deprecation 警告）、**Main.kt 示例服务器重写并支持 HTTP Range 多线程下载**。此前未单独提交/打标签的 0.0.3 里程碑内容随本版本一并发布（见下节）。自动化测试 **141 个**全绿（5 模块，0 失败 / 0 错误 / 0 跳过），**无破坏性 API 变更**。

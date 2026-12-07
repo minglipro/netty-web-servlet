@@ -4,6 +4,7 @@ import com.mingliqiye.web.netty.server.io.RequestBody
 import com.mingliqiye.web.netty.servlet.async.AsyncContextImpl
 import com.mingliqiye.web.netty.servlet.core.ServletContainer
 import com.mingliqiye.web.netty.servlet.multipart.FileItemPart
+import com.mingliqiye.web.netty.servlet.multipart.FormFieldPart
 import io.netty.channel.ChannelHandlerContext
 import io.netty.handler.codec.http.HttpRequest
 import io.netty.handler.codec.http.QueryStringDecoder
@@ -43,11 +44,12 @@ import java.util.concurrent.ConcurrentHashMap
  * HttpServletRequest 实现：包装 Netty 请求头与流式 [RequestBody]。
  *
  * 容器特定语义：
- * - 参数惰性解析（query + form-urlencoded），编码取 setCharacterEncoding > 容器默认 > UTF-8；
+ * - 参数惰性解析（query + form-urlencoded + multipart 表单字段），编码取 setCharacterEncoding > 容器默认 > UTF-8；
+ * - multipart 只解析一次，getParameter/getParts 的调用顺序不影响结果；
  * - multipart 限额优先取每 Servlet 的 MultipartConfig，缺省回退容器全局配置；
  * - ERROR/FORWARD/ASYNC 分发期间 [_dispatchUri] 重写 requestURI/queryString；
  * - 会话支持 Cookie 与 URL（;jsessionid 路径参数）双跟踪，Cookie 属性遵循 SessionCookieConfig；
- * - 路由前剥离全部路径参数（;xxx），getRequestURI 不含 jsessionid。
+ * - 路由基于未解码的原始路径（rawPath），getRequestURI 返回原始编码形态且不含 jsessionid。
  */
 internal class HttpServletRequestImpl(
 	val nettyRequest: HttpRequest,
@@ -64,24 +66,142 @@ internal class HttpServletRequestImpl(
 			if (';' !in path) return path
 			return path.split('/').joinToString("/") { it.substringBefore(';') }
 		}
+
+		/** HTTP-date 的 RFC 850 格式（两位年份）。 */
+		private val RFC_850_DATE_TIME = java.time.format.DateTimeFormatter.ofPattern(
+			"dd-MMM-yy HH:mm:ss zzz", Locale.US
+		)
+
+		/**
+		 * HTTP-date 的 RFC 1123 格式（已去掉星期，避免星期与日期不一致时解析失败）。
+		 * 日期用 `d` 而非 `dd`：RFC 1123 允许单位数日（`Tue, 3 Jun 2008 ...`）。
+		 */
+		private val RFC_1123_DATE_TIME = java.time.format.DateTimeFormatter.ofPattern(
+			"d MMM yyyy HH:mm:ss zzz", Locale.US
+		)
+
+		/** HTTP-date 的 asctime 格式（无时区，按 GMT 解释）。 */
+		private val ASCTIME_DATE_TIME = java.time.format.DateTimeFormatter.ofPattern(
+			"MMM d HH:mm:ss yyyy", Locale.US
+		).withZone(java.time.ZoneOffset.UTC)
+
+		/** 去掉开头的星期（RFC 1123/850 的 `Sun, ` 与 asctime 的 `Sun ` 两种写法）。 */
+		private val WEEKDAY_PREFIX = Regex("^[A-Za-z]+(?:,\\s*|\\s+)")
+
+		/** 解析 HTTP-date（RFC 1123 / RFC 850 / asctime），全部失败返回 null。 */
+		private fun parseHttpDate(value: String): Long? {
+			// asctime 的日期可能用空格补齐（Sun Nov  6 ...），先归一化空白再去掉星期。
+			val normalized = value.trim().replace(Regex("\\s+"), " ").replaceFirst(WEEKDAY_PREFIX, "")
+			try {
+				return java.time.ZonedDateTime.parse(normalized, RFC_1123_DATE_TIME)
+					.toInstant().toEpochMilli()
+			} catch (_: Exception) {
+				// 尝试下一种格式
+			}
+			try {
+				val parsed = java.time.ZonedDateTime.parse(normalized, RFC_850_DATE_TIME)
+				// RFC 850 的两位年份：超过当前年份 50 年的按上个世纪解释（RFC 7231 7.1.1.1）。
+				val year = if (parsed.year > java.time.LocalDate.now().year + 50) parsed.year - 100 else parsed.year
+				return parsed.withYear(year).toInstant().toEpochMilli()
+			} catch (_: Exception) {
+				// 尝试下一种格式
+			}
+			try {
+				return java.time.ZonedDateTime.parse(normalized, ASCTIME_DATE_TIME)
+					.toInstant().toEpochMilli()
+			} catch (_: Exception) {
+				return null
+			}
+		}
+
+		/** 路径百分号解码：不把 `+` 当空格（与 query 解码区分），非法转义保留原值。 */
+		private fun decodePath(value: String): String {
+			if ('%' !in value) return value
+			val out = StringBuilder(value.length)
+			var i = 0
+			while (i < value.length) {
+				if (value[i] != '%') {
+					out.append(value[i])
+					i++
+					continue
+				}
+				val bytes = java.io.ByteArrayOutputStream()
+				while (i < value.length && value[i] == '%') {
+					if (i + 2 >= value.length) return value
+					val hi = Character.digit(value[i + 1], 16)
+					val lo = Character.digit(value[i + 2], 16)
+					if (hi < 0 || lo < 0) return value
+					bytes.write((hi shl 4) or lo)
+					i += 3
+				}
+				out.append(String(bytes.toByteArray(), Charsets.UTF_8))
+			}
+			return out.toString()
+		}
+
+		/**
+		 * 解析 Host 头：`host:port`、`[v6]:port`、无端口三种形态。
+		 * IPv6 字面量保留方括号（与 requestURL 拼接一致），无端口时端口为 null。
+		 */
+		private fun parseHostHeader(value: String): Pair<String, Int?> {
+			if (value.startsWith("[")) {
+				val end = value.indexOf(']')
+				if (end > 0) {
+					val host = value.substring(0, end + 1)
+					val port = value.substring(end + 1).removePrefix(":").toIntOrNull()
+					return host to port
+				}
+			}
+			val colon = value.indexOf(':')
+			return if (colon >= 0) {
+				value.substring(0, colon) to value.substring(colon + 1).toIntOrNull()
+			} else {
+				value to null
+			}
+		}
 	}
 
 	private val attributes = ConcurrentHashMap<String, Any>()
 	private val decoder = QueryStringDecoder(nettyRequest.uri())
 
-	/** 剥离路径参数后的路由路径（;jsessionid 等不参与 Servlet 匹配）。 */
-	private val cleanPath: String = stripPathParameters(decoder.path())
+	/** 剥离路径参数后的原始（未解码）路由路径（;jsessionid 等不参与 Servlet 匹配）。 */
+	private val cleanPath: String = stripPathParameters(decoder.rawPath())
 
 	/** URL 路径参数中携带的会话 ID（;jsessionid=...）。 */
-	private val urlSessionId: String? = JSESSIONID_PATTERN.find(decoder.path())?.groupValues?.get(1)
+	private val urlSessionId: String? = JSESSIONID_PATTERN.find(decoder.rawPath())?.groupValues?.get(1)
 
 	private val cookieSessionId: String? by lazy {
 		cookies?.firstOrNull { it.name == servletContext.sessionCookieConfig.name }?.value
 	}
 
+	/** 参数、parts 与输入流缓存共用一把锁，保证并发下只解析一次、不会重复读已耗尽的 body。 */
+	private val cacheLock = Any()
+
+	@Volatile
 	private var charset: Charset? = null
+
+	@Volatile
 	private var parameters: MutableMap<String, MutableList<String>>? = null
+
+	@Volatile
 	private var parts: List<Part>? = null
+
+	/** multipart 表单字段（解析 parts 时记录），由 [cacheLock] 保护。 */
+	private var multipartFields: List<Pair<String, String>>? = null
+	private var multipartFieldsMerged = false
+
+	@Volatile
+	private var servletInputStream: ServletInputStream? = null
+
+	@Volatile
+	private var servletReader: BufferedReader? = null
+
+	@Volatile
+	private var inputStreamUsed = false
+
+	@Volatile
+	private var readerUsed = false
+
 	private var session: HttpSession? = null
 	private var asyncContext: AsyncContextImpl? = null
 
@@ -93,6 +213,10 @@ internal class HttpServletRequestImpl(
 	internal var _matchPath: String = ""
 	internal var _multipartConfig: jakarta.servlet.MultipartConfigElement? = null
 	internal var _asyncSupported: Boolean = true
+
+	/** startAsync 是否曾经成功过；置位后永不回退（供分发/清理逻辑判断）。 */
+	@Volatile
+	internal var _asyncEverStarted: Boolean = false
 
 	/** 分发期间的 URI 重写（ERROR/FORWARD/ASYNC），null 表示原始请求 URI。 */
 	internal var _dispatchUri: String? = null
@@ -119,9 +243,9 @@ internal class HttpServletRequestImpl(
 
 	override fun getContextPath(): String = container.config.contextPath
 
-	override fun getServletPath(): String = _servletPath
+	override fun getServletPath(): String = decodePath(_servletPath)
 
-	override fun getPathInfo(): String? = _pathInfo
+	override fun getPathInfo(): String? = _pathInfo?.let { decodePath(it) }
 
 	override fun getPathTranslated(): String? = null
 
@@ -129,10 +253,11 @@ internal class HttpServletRequestImpl(
 
 	override fun getScheme(): String = if (isSecure) "https" else "http"
 
-	override fun getServerName(): String = getHeader("Host")?.substringBefore(':') ?: getLocalName()
+	override fun getServerName(): String =
+		getHeader("Host")?.let { parseHostHeader(it).first } ?: getLocalName()
 
 	override fun getServerPort(): Int =
-		getHeader("Host")?.substringAfter(':', "")?.toIntOrNull() ?: getLocalPort()
+		getHeader("Host")?.let { parseHostHeader(it).second } ?: getLocalPort()
 
 	override fun getRemoteAddr(): String =
 		(ctx.channel().remoteAddress() as? InetSocketAddress)?.address?.hostAddress ?: ""
@@ -179,12 +304,8 @@ internal class HttpServletRequestImpl(
 
 	override fun getDateHeader(name: String): Long {
 		val value = getHeader(name) ?: return -1
-		return try {
-			java.time.ZonedDateTime.parse(value, java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
-				.toInstant().toEpochMilli()
-		} catch (e: Exception) {
-			throw IllegalArgumentException("Cannot parse date header $name: $value")
-		}
+		return parseHttpDate(value)
+			?: throw IllegalArgumentException("Cannot parse date header $name: $value")
 	}
 
 	override fun getCookies(): Array<Cookie>? {
@@ -204,30 +325,103 @@ internal class HttpServletRequestImpl(
 	override fun getCharacterEncoding(): String? = charset?.name()
 
 	override fun setCharacterEncoding(encoding: String) {
-		check(parameters == null) { "Parameters already parsed" }
-		charset = Charset.forName(encoding)
+		// 规范要求参数解析后调用无效果（不抛异常）。
+		synchronized(cacheLock) {
+			if (parameters != null) return
+			charset = Charset.forName(encoding)
+		}
 	}
 
 	private fun effectiveCharset(): Charset =
 		charset ?: container.defaultRequestEncoding?.let { Charset.forName(it) } ?: Charsets.UTF_8
 
-	override fun getInputStream(): ServletInputStream = NettyServletInputStream(body)
+	override fun getInputStream(): ServletInputStream = synchronized(cacheLock) {
+		check(!readerUsed) { "getReader() has already been called on this request" }
+		inputStreamUsed = true
+		servletInputStream ?: NettyServletInputStream(body).also { servletInputStream = it }
+	}
 
-	override fun getReader(): BufferedReader = BufferedReader(InputStreamReader(body.inputStream, effectiveCharset()))
+	override fun getReader(): BufferedReader = synchronized(cacheLock) {
+		check(!inputStreamUsed) { "getInputStream() has already been called on this request" }
+		readerUsed = true
+		servletReader ?: BufferedReader(InputStreamReader(body.inputStream, effectiveCharset()))
+			.also { servletReader = it }
+	}
 
 	private fun parseParameters(): MutableMap<String, MutableList<String>> {
 		parameters?.let { return it }
-		val result = LinkedHashMap<String, MutableList<String>>()
-		QueryStringDecoder(nettyRequest.uri(), effectiveCharset()).parameters()
-			.forEach { (k, v) -> result.getOrPut(k) { mutableListOf() }.addAll(v) }
-		val type = contentType
-		if (type != null && type.startsWith("application/x-www-form-urlencoded", true)) {
-			val formBody = body.inputStream.readBytes().toString(effectiveCharset())
-			QueryStringDecoder("?$formBody", effectiveCharset()).parameters()
+		synchronized(cacheLock) {
+			parameters?.let { return it }
+			val result = LinkedHashMap<String, MutableList<String>>()
+			// 分发期间以 _dispatchUri（含 query）为基准，保证 FORWARD/ERROR/ASYNC 目标参数生效。
+			QueryStringDecoder(_dispatchUri ?: nettyRequest.uri(), effectiveCharset()).parameters()
 				.forEach { (k, v) -> result.getOrPut(k) { mutableListOf() }.addAll(v) }
+			val type = contentType
+			when {
+				type != null && type.startsWith("multipart/", true) -> {
+					// multipart 表单字段也是请求参数；parts 只解析一次，不会重复读 body。
+					parseMultipart()
+					mergeMultipartFieldsLocked(result)
+				}
+
+				type != null && type.startsWith("application/x-www-form-urlencoded", true) -> {
+					val formBody = body.inputStream.readBytes().toString(effectiveCharset())
+					QueryStringDecoder("?$formBody", effectiveCharset()).parameters()
+						.forEach { (k, v) -> result.getOrPut(k) { mutableListOf() }.addAll(v) }
+				}
+			}
+			parameters = result
+			return result
 		}
-		parameters = result
-		return result
+	}
+
+	/** 把 multipart 表单字段并入参数表（只并入一次）。 */
+	private fun mergeMultipartFieldsLocked(target: MutableMap<String, MutableList<String>>) {
+		if (multipartFieldsMerged) return
+		multipartFields?.forEach { (name, value) ->
+			target.getOrPut(name) { mutableListOf() }.add(value)
+		}
+		multipartFieldsMerged = true
+	}
+
+	/**
+	 * 解析 multipart（只解析一次，结果同时供 getParts 与 getParameter 使用）。
+	 * 表单字段既并入请求参数，也保留为 Part；文件与字段 part 都记录上传目录供 [Part.write] 使用。
+	 */
+	private fun parseMultipart(): List<Part> {
+		parts?.let { return it }
+		synchronized(cacheLock) {
+			parts?.let { return it }
+			val mc = _multipartConfig
+			log.debug { "Parsing multipart for $requestURI (perServletConfig=${mc != null})" }
+			// write() 相对路径的基准目录：当前 Servlet 的 MultipartConfig.location，缺省回退临时目录。
+			val location = mc?.location?.takeIf { it.isNotEmpty() }?.let { java.nio.file.Path.of(it) }
+				?: java.nio.file.Path.of(System.getProperty("java.io.tmpdir"))
+			val factory = DiskFileItemFactory.builder()
+			if (mc?.location?.isNotEmpty() == true) factory.setPath(location)
+			val upload = JakartaServletFileUpload(factory.get())
+			upload.fileSizeMax = mc?.maxFileSize?.let { if (it < 0) Long.MAX_VALUE else it }
+				?: container.config.multipartMaxFileSize
+			upload.sizeMax = mc?.maxRequestSize?.let { if (it < 0) Long.MAX_VALUE else it }
+				?: container.config.multipartMaxRequestSize
+			val items = upload.parseRequest(this)
+			val result = mutableListOf<Part>()
+			val fields = mutableListOf<Pair<String, String>>()
+			for (item in items) {
+				if (item.isFormField) {
+					// 表单字段既并入请求参数（getParameter 可用），也保留为 Part（getPart 可用）。
+					// Servlet 规范要求 getParts() 返回全部 part，Spring 的 @RequestPart 依赖这一点。
+					fields.add(item.fieldName to item.getString(effectiveCharset()))
+					result.add(FormFieldPart(item, location))
+				} else {
+					result.add(FileItemPart(item, location))
+				}
+			}
+			parts = result
+			multipartFields = fields
+			log.debug { "Multipart parsed: ${result.size} part(s) for $requestURI" }
+			return result
+		}
 	}
 
 	override fun getParameter(name: String): String? = parseParameters()[name]?.firstOrNull()
@@ -246,35 +440,25 @@ internal class HttpServletRequestImpl(
 		if (type == null || !type.startsWith("multipart/", true)) {
 			throw ServletException("Request is not multipart")
 		}
-		parts?.let { return it }
-		val mc = _multipartConfig
-		log.debug { "Parsing multipart for $requestURI (perServletConfig=${mc != null})" }
-		val factory = DiskFileItemFactory.builder()
-		mc?.location?.takeIf { it.isNotEmpty() }?.let { factory.setPath(java.nio.file.Path.of(it)) }
-		val upload = JakartaServletFileUpload(factory.get())
-		upload.fileSizeMax = mc?.maxFileSize?.let { if (it < 0) Long.MAX_VALUE else it }
-			?: container.config.multipartMaxFileSize
-		upload.sizeMax = mc?.maxRequestSize?.let { if (it < 0) Long.MAX_VALUE else it }
-			?: container.config.multipartMaxRequestSize
-		val items = upload.parseRequest(this)
-		val result = mutableListOf<Part>()
-		for (item in items) {
-			if (item.isFormField) {
-				parseParameters().getOrPut(item.fieldName) { mutableListOf() }
-					.add(item.getString(effectiveCharset()))
-			} else {
-				result.add(FileItemPart(item))
-			}
-		}
-		parts = result
-		log.debug { "Multipart parsed: ${result.size} file part(s) for $requestURI" }
-		return result
+		return parseMultipart()
 	}
 
 	override fun getPart(name: String): Part? {
 		val type = contentType
 		if (type == null || !type.startsWith("multipart/", true)) return null
 		return getParts().firstOrNull { it.name == name }
+	}
+
+	/** 删除本次请求解析出的 multipart 临时文件；未解析过则不做事，重复调用安全。 */
+	internal fun cleanupMultipart() {
+		val parsed = parts ?: return
+		for (part in parsed) {
+			try {
+				part.delete()
+			} catch (e: Exception) {
+				log.debug { "Failed to delete multipart item: ${e.message}" }
+			}
+		}
 	}
 
 	override fun getAttribute(name: String): Any? = attributes[name]
@@ -423,6 +607,7 @@ internal class HttpServletRequestImpl(
 		check(!isAsyncStarted) { "Async already started" }
 		val async = AsyncContextImpl(this, servletResponse, container, request, response)
 		asyncContext = async
+		_asyncEverStarted = true
 		container.scheduleAsyncTimeout(async)
 		log.debug { "Async started for $requestURI (timeout=${async.timeout}ms)" }
 		return async
@@ -458,8 +643,8 @@ internal class HttpServletRequestImpl(
 		}
 		val matchValue = when (match) {
 			MappingMatch.EXTENSION -> pattern!!.substring(2)
-			MappingMatch.PATH -> _pathInfo?.removePrefix("/") ?: ""
-			MappingMatch.EXACT -> _matchPath
+			MappingMatch.PATH -> getPathInfo()?.removePrefix("/") ?: ""
+			MappingMatch.EXACT -> decodePath(_matchPath)
 			else -> ""
 		}
 		return object : HttpServletMapping {

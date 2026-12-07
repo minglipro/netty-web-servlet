@@ -39,6 +39,8 @@ class WebSocketClientIntegrationTest {
 	class LoopbackServerEndpoint : Endpoint() {
 		override fun onOpen(session: Session, config: EndpointConfig) {
 			session.addMessageHandler(String::class.java, MessageHandler.Whole<String> { text ->
+				// 记录处理线程，用于回归验证回调已离开 Netty 事件循环
+				serverThreadsStatic.add(Thread.currentThread().name to text)
 				session.basicRemote.sendText("echo:$text")
 			})
 			session.addMessageHandler(ByteBuffer::class.java, MessageHandler.Whole<ByteBuffer> { data ->
@@ -132,6 +134,9 @@ class WebSocketClientIntegrationTest {
 
 	companion object {
 		val serverClosedStatic = ConcurrentHashMap<String, CloseReason>()
+
+		/** 服务端 @onMessage 的处理线程与消息内容，用于校验"回调已离开事件循环且保序"。 */
+		val serverThreadsStatic = LinkedBlockingQueue<Pair<String, String>>()
 		val classTextsStatic = LinkedBlockingQueue<String>()
 		val classClosedStatic = CompletableFuture<CloseReason>()
 		val annotatedTextsStatic = LinkedBlockingQueue<String>()
@@ -199,7 +204,49 @@ class WebSocketClientIntegrationTest {
 		session.close(CloseReason(CloseReason.CloseCodes.NORMAL_CLOSURE, "client-bye"))
 		val clientReason = client.closed.get(5, TimeUnit.SECONDS)
 		assertEquals(CloseReason.CloseCodes.NORMAL_CLOSURE, clientReason.closeCode)
+		// 端点回调已改为在工作线程串行执行（离开事件循环），服务端 onClose 可能略晚于客户端
+		val closedDeadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+		while (System.nanoTime() < closedDeadline &&
+			serverClosedStatic.values.none { it.reasonPhrase == "client-bye" }
+		) {
+			Thread.sleep(20)
+		}
 		assertTrue(serverClosedStatic.values.any { it.reasonPhrase == "client-bye" })
+	}
+
+	@Test
+	fun `endpoint callbacks run off the event loop and keep message order`() {
+		serverThreadsStatic.clear()
+		val client = CollectorEndpoint()
+		val session = server.container.webSockets.connectToServer(
+			client,
+			ClientEndpointConfig.Builder.create().build(),
+			URI.create("$base/ws/echo"),
+		)
+
+		val count = 20
+		repeat(count) { session.basicRemote.sendText("m$it") }
+
+		val echoed = (0 until count).map { client.texts.poll(5, TimeUnit.SECONDS) }
+		assertEquals((0 until count).map { "echo:m$it" }, echoed)
+
+		// 收集服务端处理记录（异步回调，给 5 秒窗口）
+		val handled = ArrayList<Pair<String, String>>()
+		val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+		while (handled.size < count && System.nanoTime() < deadline) {
+			serverThreadsStatic.poll(50, TimeUnit.MILLISECONDS)?.let { handled.add(it) }
+		}
+		assertEquals(count, handled.size, "服务端应处理完全部消息")
+		assertEquals(
+			(0 until count).map { "m$it" },
+			handled.map { it.second },
+			"同一会话内消息必须按到达顺序处理",
+		)
+		assertTrue(
+			handled.none { it.first.contains("EventLoop", ignoreCase = true) },
+			"端点回调不应运行在 Netty 事件循环上，实际线程: ${handled.map { it.first }.distinct()}",
+		)
+		session.close()
 	}
 
 	@Test

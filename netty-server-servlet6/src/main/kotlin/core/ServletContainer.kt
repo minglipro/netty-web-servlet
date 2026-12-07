@@ -208,59 +208,92 @@ class ServletContainer(val config: ServletServerConfig = ServletServerConfig()) 
 		bus.requestInitialized(request)
 		log.debug { "Request ${nettyRequest.method()} ${request.requestURI} (active=$activeRequests)" }
 		try {
-			if (com.mingliqiye.web.netty.server.io.WebSockets.isUpgradeRequest(nettyRequest) &&
-				webSockets.tryUpgrade(request, response)
-			) {
-				log.debug { "Request ${request.requestURI} upgraded to WebSocket (native endpoint)" }
-			} else {
+			try {
 				val path = request.requestURI.removePrefix(config.contextPath).ifEmpty { "/" }
+				// 认证前置：Basic 凭据在路由/升级之前解析，使 WebSocket 升级同样受保护
 				if (config.realm != null) {
 					authenticateBasicIfPresent(request)
 				}
-				val handled = if (isFormLoginPost(path, request)) {
-					handleFormLogin(request, response)
-					true
+				val upgradeRequest = com.mingliqiye.web.netty.server.io.WebSockets.isUpgradeRequest(nettyRequest)
+				if (upgradeRequest && !enforceUpgradeConstraint(path, request, response)) {
+					// 约束拒绝：响应已按 401/403 写出，既不握手也不进入 Servlet 链
+					log.debug { "WebSocket upgrade for ${request.requestURI} rejected by security constraint" }
+				} else if (upgradeRequest && webSockets.tryUpgrade(request, response)) {
+					log.debug { "Request ${request.requestURI} upgraded to WebSocket (native endpoint)" }
 				} else {
-					runChain(path, request, response)
+					val handled = if (isFormLoginPost(path, request)) {
+						handleFormLogin(request, response)
+						true
+					} else {
+						runChain(path, request, response)
+					}
+					if (!handled) {
+						log.debug { "No servlet matched path '$path', sending 404" }
+						response.sendError(404)
+					}
 				}
-				if (!handled) {
-					log.debug { "No servlet matched path '$path', sending 404" }
-					response.sendError(404)
+			} catch (t: Throwable) {
+				// 捕获 Throwable：Error（NoClassDefFoundError/StackOverflowError/AssertionError 等）
+				// 若逃逸出 handle 既不写响应也不收尾，连接悬挂且计数泄漏，因此统一按 500 处理
+				log.error("Servlet processing failed: ${request.requestURI}", t)
+				if (!response.isCommitted) {
+					response.reset()
+					response.errorException = t
+					if (generateSequence(t) { it.cause }.any { it is BodyTooLargeException }) {
+						response.sendError(413)
+					} else {
+						response.sendError(500)
+					}
 				}
 			}
-		} catch (e: Exception) {
-			log.error("Servlet processing failed: ${request.requestURI}", e)
-			if (!response.isCommitted) {
-				response.reset()
-				response.errorException = e
-				if (generateSequence(e as Throwable) { it.cause }.any { it is BodyTooLargeException }) {
-					response.sendError(413)
+			// 写响应：升级后由 WS 会话接管；进入过异步则由 AsyncContextImpl.complete() 写。
+			// 不能用 isAsyncStarted 判断——同步 complete() 会把它置 false，从而在此重复写出响应
+			if (request._upgraded) {
+				log.debug { "Request ${request.requestURI} upgraded to WebSocket, response deferred to WS session" }
+			} else if (!request._asyncEverStarted) {
+				if (response.isError) {
+					performErrorDispatch(request, response)
+				}
+				if (response.isStreaming) {
+					response.finishStream()
 				} else {
-					response.sendError(500)
+					Responses.write(ctx, nettyRequest, response.toFullHttpResponse())
 				}
-			}
-		}
-		if (request._upgraded) {
-			log.debug { "Request ${request.requestURI} upgraded to WebSocket, response deferred to WS session" }
-			bus.requestDestroyed(request)
-			body.abandon()
-			active.decrementAndGet()
-			return
-		}
-		if (!request.isAsyncStarted) {
-			if (response.isError) {
-				performErrorDispatch(request, response)
-			}
-			if (response.isStreaming) {
-				response.finishStream()
 			} else {
-				Responses.write(ctx, nettyRequest, response.toFullHttpResponse())
+				log.debug { "Request ${request.requestURI} entered async mode, response deferred" }
 			}
-			bus.requestDestroyed(request)
-			body.abandon()
-			active.decrementAndGet()
-		} else {
-			log.debug { "Request ${request.requestURI} entered async mode, response deferred" }
+		} finally {
+			// 收尾出口唯一：①正常同步 ②WebSocket 升级 ③异常（含 Error）都在这里清理一次；
+			// ④异步请求的收尾由 AsyncContextImpl.complete() 负责，用 "是否进入过异步" 判据跳过，避免重复
+			if (!request._asyncEverStarted) {
+				finishRequest(request, body)
+			}
+		}
+	}
+
+	/** 同步/升级/异常路径的统一收尾：只由 [handle] 的 finally 调用一次。 */
+	private fun finishRequest(request: HttpServletRequestImpl, body: RequestBody) {
+		cleanupRequestResources(request)
+		bus.requestDestroyed(request)
+		body.abandon()
+		requestFinished()
+	}
+
+	/** 异步完成收尾：只由 `AsyncContextImpl.complete()` 调用一次，与同步路径共用资源清理。 */
+	internal fun finishAsyncRequest(request: HttpServletRequestImpl) {
+		cleanupRequestResources(request)
+		request.body.abandon()
+		request.asyncCompleted()
+		bus.requestDestroyed(request)
+		requestFinished()
+	}
+
+	/** 清理请求级临时资源（multipart 临时文件）：失败只记日志，不影响后续收尾与在途计数递减。 */
+	private fun cleanupRequestResources(request: HttpServletRequestImpl) {
+		try {
+			request.cleanupMultipart()
+		} catch (t: Throwable) {
+			log.error("Failed to clean up request resources for ${request.requestURI}", t)
 		}
 	}
 
@@ -291,8 +324,8 @@ class ServletContainer(val config: ServletServerConfig = ServletServerConfig()) 
 			} else {
 				response.renderDefaultError()
 			}
-		} catch (e: Exception) {
-			log.error("Error dispatch failed: ${request.requestURI}", e)
+		} catch (t: Throwable) {
+			log.error("Error dispatch failed: ${request.requestURI}", t)
 			response.renderDefaultError()
 		} finally {
 			request._dispatcherType = previousType
@@ -351,8 +384,12 @@ class ServletContainer(val config: ServletServerConfig = ServletServerConfig()) 
 	}
 
 	private fun matchServlet(path: String): Pair<ServletRegistrationImpl, String>? {
+		// 精确优先：只比较真正的精确模式。"/" 是默认映射，扩展名（*.ext）与前缀（prefix/*）
+		// 模式也不是精确匹配，否则注册了 "/" 的 DefaultServlet 会抢在 "/*" 之前命中每个路径
 		for (registration in servlets.values) {
-			if (path in registration.mappings) return registration to path
+			for (pattern in registration.mappings) {
+				if (pattern == path && isExactMapping(pattern)) return registration to path
+			}
 		}
 		var best: Pair<ServletRegistrationImpl, String>? = null
 		for (registration in servlets.values) {
@@ -375,20 +412,27 @@ class ServletContainer(val config: ServletServerConfig = ServletServerConfig()) 
 		return null
 	}
 
+	/** 是否为真正的精确模式：排除默认映射 "/"、扩展名模式与路径前缀模式。 */
+	private fun isExactMapping(pattern: String): Boolean =
+		pattern != "/" && !pattern.startsWith("*.") && !pattern.endsWith("/*")
+
 	internal fun dispatchAsync(async: AsyncContextImpl, path: String) {
 		val request = async.request
 		val response = async.response
 		log.debug { "Async dispatch to '$path' for ${request.requestURI}" }
 		request.resetAsyncForDispatch()
+		// 旧 AsyncContext 的定时任务必须撤销：否则旧超时可能在下一轮异步完成后才触发，造成重复收尾
+		async.cancelTimeout()
 		val previousUri = request._dispatchUri
 		try {
-			val target = path.removePrefix(config.contextPath).ifEmpty { "/" }
-			request._dispatchUri = config.contextPath + target
+			// 目标可能带 query（dispatch("/target?x=1")）：只用路径部分路由，query 回填 _dispatchUri
+			val (target, dispatchUri) = resolveDispatchTarget(path)
+			request._dispatchUri = dispatchUri
 			if (!runChain(target, request, response) && !response.isCommitted) {
 				response.sendError(404)
 			}
-		} catch (e: Exception) {
-			async.fireError(e)
+		} catch (t: Throwable) {
+			async.fireError(t)
 			return
 		} finally {
 			request._dispatchUri = previousUri
@@ -398,11 +442,29 @@ class ServletContainer(val config: ServletServerConfig = ServletServerConfig()) 
 		}
 	}
 
+	/**
+	 * 拆分分发目标（forward / async dispatch）：路由只用路径部分，
+	 * query 原样回填到 `_dispatchUri`（请求侧约定 `_dispatchUri` 含 query，参数解析据此取值）。
+	 *
+	 * @return 已剥离 contextPath 的路由路径 与 应写入 `_dispatchUri` 的完整 URI
+	 */
+	internal fun resolveDispatchTarget(target: String): Pair<String, String> {
+		val path = target.substringBefore('?').removePrefix(config.contextPath).ifEmpty { "/" }
+		val query = target.substringAfter('?', "")
+		return path to (config.contextPath + path + if (query.isEmpty()) "" else "?$query")
+	}
+
+	/** 按 [AsyncContextImpl] 当前 timeout 重新登记超时任务；timeout<=0（规范=不超时）只撤销不登记。 */
 	internal fun scheduleAsyncTimeout(async: AsyncContextImpl) {
+		// 先撤销旧任务并取得新代际：cancel 无法中止已开始执行的旧任务，由代际判据将其作废
+		val generation = async.cancelTimeout()
+		if (async.completed) return
 		val timeout = async.timeout
-		if (timeout > 0) {
-			async.timeoutFuture = scheduler.schedule({ async.fireTimeout() }, timeout, TimeUnit.MILLISECONDS)
+		if (timeout <= 0) {
+			log.debug { "Async timeout disabled for ${async.request.requestURI}" }
+			return
 		}
+		async.timeoutFuture = scheduler.schedule({ async.fireTimeout(generation) }, timeout, TimeUnit.MILLISECONDS)
 	}
 
 	internal fun getRequestDispatcher(path: String): RequestDispatcher = RequestDispatcherImpl(this, path)
@@ -515,6 +577,25 @@ class ServletContainer(val config: ServletServerConfig = ServletServerConfig()) 
 		}
 		return true
 	}
+
+	/**
+	 * WebSocket 升级前的安全校验：按目标路径匹配到的 Servlet 注册执行其声明式约束
+	 * （与 [runChain] 中 REQUEST 分发的约束逻辑一致），无约束时放行。
+	 * 拒绝时沿用 [challenge] 语义：BASIC 发 401 挑战、FORM 跳转登录页、已认证但角色不符或 DENY 回 403。
+	 *
+	 * 取舍：升级不重走 Filter 链——Filter 可能改写响应头/响应体而破坏 101 握手，
+	 * 因此通配前缀映射（斜杠加星号）上的鉴权 Filter 对原生 WebSocket 端点不生效，端点需自行校验。
+	 */
+	private fun enforceUpgradeConstraint(
+		path: String,
+		request: HttpServletRequestImpl,
+		response: HttpServletResponseImpl,
+	): Boolean {
+		if (config.realm == null) return true
+		val security = matchServlet(path)?.first?.servletSecurity ?: return true
+		val constraint = security.httpMethodConstraints.firstOrNull { it.methodName == request.method } ?: security
+		return enforceConstraint(constraint, request, response)
+	}
 }
 
 /** 按路径获取的 RequestDispatcher：forward 全量移交、include 局部嵌入，均重走 Filter 链。 */
@@ -534,10 +615,12 @@ internal class RequestDispatcherImpl(
 		req.queryString?.let { req.setAttribute("jakarta.servlet.forward.query_string", it) }
 		val previous = req._dispatcherType
 		val previousUri = req._dispatchUri
+		// 目标可能带 query（forward("/target?x=1")）：只用路径部分路由，query 回填 _dispatchUri
+		val (target, dispatchUri) = container.resolveDispatchTarget(path)
 		req._dispatcherType = DispatcherType.FORWARD
-		req._dispatchUri = req.contextPath + path
+		req._dispatchUri = dispatchUri
 		try {
-			if (!container.runChain(path, req, response as HttpServletResponseImpl)) {
+			if (!container.runChain(target, req, response as HttpServletResponseImpl)) {
 				response.sendError(404)
 			}
 		} finally {

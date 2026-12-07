@@ -281,7 +281,7 @@ server:
 3. 扩展名 `*.do`
 4. 默认 Servlet `/`
 
-命中后按模式正确拆分 `servletPath` / `pathInfo`；无匹配 → 404（走错误页体系）。请求路径中的 `;jsessionid=...` 路径参数在路由前剥离。
+命中后按模式正确拆分 `servletPath` / `pathInfo`；无匹配 → 404（走错误页体系）。路由基于**未解码的原始路径**：`%3B` / `%2F` 不会被误当作路径参数或分段符，`getRequestURI()` 返回编码形态，`servletPath` / `pathInfo` 按规范解码后暴露。`;jsessionid=...` 路径参数在路由前剥离；`/` 默认映射只在最后兜底，不会抢在 `/*` 之前。
 
 **Servlet 动态注册（`ServletRegistration.Dynamic` 完整实现）**
 - `addServlet(name, servlet, vararg urlPatterns)`，支持一个 Servlet 多映射
@@ -321,13 +321,13 @@ server:
 
 ### 2.5 HttpServletRequest 实现要点
 
-- 请求行/URI：`getMethod` / `getRequestURI`（分发时重写）/ `getRequestURL`（HTTPS 时 https 重建）/ `getQueryString` / `getContextPath` / `getServletPath` / `getPathInfo` / `getProtocol`
-- 连接信息：`getRemoteAddr/Host/Port`、`getLocalName/Addr/Port`、`getServerName`（优先 Host 头）/ `getServerPort`
-- 头：`getHeader(s)` / `getHeaderNames` / `getIntHeader` / `getDateHeader`（HTTP 日期格式解析）
+- 请求行/URI：`getMethod` / `getRequestURI`（**编码形态**，分发时重写）/ `getRequestURL`（HTTPS 时 https 重建）/ `getQueryString`（随分发目标变化）/ `getContextPath` / `getServletPath` / `getPathInfo`（**解码形态**）/ `getProtocol`
+- 连接信息：`getRemoteAddr/Host/Port`、`getLocalName/Addr/Port`、`getServerName`（优先 Host 头，支持 `[v6]:port`）/ `getServerPort`
+- 头：`getHeader(s)` / `getHeaderNames` / `getIntHeader` / `getDateHeader`（**RFC 1123 / RFC 850 / asctime 三种 HTTP 日期**）
 - Cookie：`getCookies()` 解析 Cookie 头
-- 参数：query string + `application/x-www-form-urlencoded` 表单合并解析，`getParameter/Values/Names/Map`，多值保序
-- **multipart**：`getParts()` / `getPart(name)`，commons-fileupload2 解析，限额取每 Servlet `MultipartConfig`，缺省用容器全局值
-- 体：`getInputStream()`（流式 ServletInputStream）/ `getReader()`（按 charset 解码）/ `getContentLength(Long)` / `getContentType` / `setCharacterEncoding`
+- 参数：query string + `application/x-www-form-urlencoded` + **multipart 表单字段**统一合并，`getParameter/Values/Names/Map` 多值保序；**解析与 `getParts()` 调用顺序无关**，body 只读一次
+- **multipart**：`getParts()` / `getPart(name)`（commons-fileupload2，限额取每 Servlet `MultipartConfig`，缺省用容器全局值）；**表单字段同样作为 `Part` 返回**（`getSubmittedFileName()` 为 `null`），Spring `@RequestPart` 可直接使用；`Part.write()` 相对路径解析到 `MultipartConfig.location`（拒绝绝对路径与 `..`）；请求结束时自动清理临时文件
+- 体：`getInputStream()`（流式 ServletInputStream）/ `getReader()`（按 charset 解码）；**二者互斥**（混用抛 `IllegalStateException`），重复调用返回同一实例；`getContentLength(Long)` / `getContentType` / `setCharacterEncoding`（参数已解析后静默忽略，不抛异常）
 - 属性：`get/set/removeAttribute`，**触发 ServletRequestAttributeListener**
 - 本地化：`getLocale(s)` 解析 Accept-Language 权重排序
 - 会话：`getSession(create)` / `changeSessionId()` / `getRequestedSessionId` / `isRequestedSessionIdValid/FromCookie/FromURL`（解析 `;jsessionid`）
@@ -338,12 +338,12 @@ server:
 
 ### 2.6 HttpServletResponse 实现要点
 
-- 状态：`setStatus` / `getStatus` / `sendError(sc[, msg])`（触发 ERROR 分发）/ `sendRedirect(location[, sc, clearBuffer])`
+- 状态：`setStatus` / `getStatus` / `sendError(sc[, msg])`（触发 ERROR 分发）/ `sendRedirect(location[, sc, clearBuffer])`（**相对路径自动转换为绝对 URL**，`http(s)://`、`//` 开头原样保留）
 - 头：`setHeader`（**value 传 null 时移除该头**，Spring 会这样调用）/ `addHeader` / `setIntHeader` / `addIntHeader` / `setDateHeader` / `addDateHeader` / `containsHeader` / `getHeader(s)` / `getHeaderNames`
 - Cookie：`addCookie`（支持 name/value/domain/path/maxAge/secure/httpOnly/comment/自定义属性）
-- 体：`getOutputStream()` / `getWriter()` 互斥；`setContentType`（含 charset 解析）/ `setCharacterEncoding` / `setContentLength(Long)` / `setLocale`
-- **缓冲与流式**：缓冲区 `responseBufferSize`（`setBufferSize`/`getBufferSize`），响应完成前调用 `flushBuffer()` 即切换 **chunked 流式输出**；未 flush 则聚合为带 Content-Length 的完整响应
-- `reset()`（清头+状态+缓冲）/ `resetBuffer()` / `isCommitted()`
+- 体：`getOutputStream()` / `getWriter()` 互斥；`setContentType`（含 charset 解析）/ `setCharacterEncoding`（**发送时自动追加进 `Content-Type`**）/ `setContentLength(Long)` / `setLocale`；`reset()` / `resetBuffer()` / `sendError()` 会**丢弃 writer 中尚未 flush 的字符**
+- **缓冲与流式**：缓冲区 `responseBufferSize`（`setBufferSize`/`getBufferSize`），响应完成前调用 `flushBuffer()` 即切换 **chunked 流式输出**；未 flush 则聚合为完整响应，且 **`Content-Length` 一律按实际字节数校正**——与声明值不符时记 warn 并强制 `Connection: close`（HEAD 请求保持声明值）
+- `reset()`（清头+状态+缓冲+writer）/ `resetBuffer()` / `isCommitted()`；`sendError` / `sendRedirect` 之后的 `flushBuffer()` 为 no-op
 - **`encodeURL` / `encodeRedirectURL`**：URL 会话跟踪生效且会话存在、ID 非来自 Cookie 时追加 `;jsessionid=<id>`（剥离旧值、保留 query/fragment），否则原样返回（见 2.7）
 
 ### 2.7 HttpSession 与会话管理
@@ -381,8 +381,8 @@ server:
 - `startAsync()` / `startAsync(req, resp)`，`hasOriginalRequestAndResponse` 区分
 - `dispatch()` / `dispatch(path)` / `dispatch(context, path)`：以 ASYNC 分发重走目标链，未再 startAsync 时自动 complete
 - `start(Runnable)`：在容器协程作用域（`Dispatchers.Default`）执行
-- `complete()`：提交响应、触发 onComplete、结束请求计数
-- `setTimeout(ms)` / `getTimeout()`：默认取 `asyncTimeoutMillis`（30s），0 = 不超时；专用守护线程调度器 `servlet-async-timeout` 触发 `AsyncListener.onTimeout`
+- `complete()`：**幂等**（CAS 保证只执行一次），提交响应、触发 onComplete、结束请求计数；同步完成与后台完成都不会重复写响应
+- `setTimeout(ms)` / `getTimeout()`：默认取 `asyncTimeoutMillis`（30s），0 = 不超时；**运行时修改会取消旧定时器并按新值重排**，`getTimeout()` 与实际计时一致；专用守护线程 `servlet-async-timeout` 触发 `AsyncListener.onTimeout`
 - `addListener` 两形态（带/不带原始 request/response），onComplete/onTimeout/onError/onStartAsync 全事件
 - 异步期间请求不计入完成，`activeRequests` 持续统计（优雅停机排空依据）
 - 链上 Servlet 或任一 Filter `asyncSupported=false` 时 `startAsync` 抛 IllegalStateException
@@ -398,7 +398,12 @@ server:
 | 原生端点 | `tryUpgrade()`：按请求路径匹配已注册端点（精确路径 + `/{param}` 模板）               | **Servlet Filter 链之前**，命中即升级，不进入 Servlet 链（与 Tomcat `WsFilter` 在链首拦截升级的语义一致）                                                                                                        |
 | 框架集成 | `upgradeHttpToWebSocket(request, response, config, pathParams)` | Spring `StandardWebSocketUpgradeStrategy` 在 Servlet 链内调用；**自动解包 ServletRequestWrapper/ServletResponseWrapper 链**（sa-token 等 Filter 包装过的请求/响应也能升级） |
 
-> 原生端点升级发生在 Filter 链之前是**有意设计**，与 Tomcat 行为一致：WebSocket 握手不是普通 Servlet 请求。若需用 Filter 拦截/鉴权 WS 握手，请走 Spring 集成路径（`@EnableWebSocket`），升级在链内发生。
+> 原生端点升级发生在 Filter 链之前是**有意设计**，与 Tomcat 行为一致：WebSocket 握手不是普通 Servlet 请求。升级前仍会执行容器管理的安全约束（`ServletSecurity` / BASIC 认证），被拒绝时返回 401/403。若需用 Filter 拦截/鉴权 WS 握手，请走 Spring 集成路径（`@EnableWebSocket`），升级在链内发生。
+
+**回调线程模型**
+- 端点回调（`onOpen` / `onMessage` Whole 与 Partial / `onPong` / `onError` / `onClose`）**不在 Netty 事件循环上执行**：经 `SerialExecutor` 投递到 `Dispatchers.IO` 工作线程，回调里调用 JDBC / Redis / 文件 IO 等阻塞代码不会卡住 I/O 线程
+- 同一会话内回调**严格按提交顺序串行执行**（`onOpen` → 消息 → `onError` / `onClose`）；不同会话之间完全并行
+- 因此端点内可安全使用阻塞式 `RemoteEndpoint.Basic`，不会因在事件循环上等待写结果而死锁
 
 **端点注册与握手**
 - `addEndpoint(Class)`：解析 `@ServerEndpoint`（path/subprotocols/decoders/encoders/configurator）

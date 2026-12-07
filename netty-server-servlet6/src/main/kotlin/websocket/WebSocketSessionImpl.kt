@@ -99,6 +99,17 @@ internal class WebSocketSessionImpl(
 	private val basicRemote = BasicRemote()
 	private val asyncRemote = AsyncRemote()
 
+	/**
+	 * 端点回调的串行队列：回调不在 Netty 事件循环上执行（避免业务阻塞 I/O 线程），
+	 * 但同一会话内严格按提交顺序执行（onOpen → 消息 → onError/onClose）。
+	 */
+	private val callbackQueue = SerialExecutor(wsContainer.callbackExecutor)
+
+	/** 把端点回调投递到工作线程，保持该会话内的执行顺序。 */
+	internal fun executeOnWorker(block: () -> Unit) {
+		callbackQueue.execute(Runnable(block))
+	}
+
 	override fun getContainer(): WebSocketContainer = wsContainer
 
 	override fun getId(): String = id
@@ -214,7 +225,7 @@ internal class WebSocketSessionImpl(
 
 	// ---- 消息分发（由 WebSocketFrameHandler 调用） ----
 
-	internal fun dispatchTextPartial(text: String, last: Boolean) {
+	internal fun dispatchTextPartial(text: String, last: Boolean) = executeOnWorker {
 		val matched = synchronized(handlers) { handlers.filter { it.partial && it.messageType.isAssignableFrom(String::class.java) } }
 		for (entry in matched) {
 			runCatching {
@@ -224,7 +235,7 @@ internal class WebSocketSessionImpl(
 		}
 	}
 
-	internal fun dispatchTextWhole(text: String) {
+	internal fun dispatchTextWhole(text: String) = executeOnWorker {
 		val matched = synchronized(handlers) { handlers.filter { !it.partial && it.messageType.isAssignableFrom(String::class.java) } }
 		for (entry in matched) {
 			runCatching {
@@ -234,7 +245,7 @@ internal class WebSocketSessionImpl(
 		}
 	}
 
-	internal fun dispatchBinaryPartial(data: ByteBuffer, last: Boolean) {
+	internal fun dispatchBinaryPartial(data: ByteBuffer, last: Boolean) = executeOnWorker {
 		val matched = synchronized(handlers) { handlers.filter { it.partial && it.messageType.isAssignableFrom(ByteBuffer::class.java) } }
 		for (entry in matched) {
 			runCatching {
@@ -244,7 +255,7 @@ internal class WebSocketSessionImpl(
 		}
 	}
 
-	internal fun dispatchBinaryWhole(data: ByteBuffer) {
+	internal fun dispatchBinaryWhole(data: ByteBuffer) = executeOnWorker {
 		val matched = synchronized(handlers) { handlers.filter { !it.partial && it.messageType.isAssignableFrom(ByteBuffer::class.java) } }
 		for (entry in matched) {
 			runCatching {
@@ -254,7 +265,7 @@ internal class WebSocketSessionImpl(
 		}
 	}
 
-	internal fun dispatchPong(data: ByteBuffer) {
+	internal fun dispatchPong(data: ByteBuffer) = executeOnWorker {
 		val message = object : PongMessage {
 			override fun getApplicationData(): ByteBuffer = data.asReadOnlyBuffer()
 		}
@@ -267,7 +278,7 @@ internal class WebSocketSessionImpl(
 		}
 	}
 
-	internal fun dispatchDecoded(message: Any) {
+	internal fun dispatchDecoded(message: Any) = executeOnWorker {
 		val matched = synchronized(handlers) { handlers.filter { it.messageType.isInstance(message) } }
 		for (entry in matched) {
 			runCatching {
@@ -308,14 +319,21 @@ internal class WebSocketSessionImpl(
 		open.set(false)
 		wsContainer.openSessions.remove(this)
 		log.debug { "WebSocket session $id closed: ${reason.closeCode.code}" }
-		runCatching { endpoint.onClose(this, reason) }.onFailure {
-			log.debug { "onClose callback failed for session $id: $it" }
+		// onClose 排在已入队的消息之后执行，保证"先处理完消息再回调关闭"。
+		executeOnWorker {
+			runCatching { endpoint.onClose(this, reason) }.onFailure {
+				log.debug { "onClose callback failed for session $id: $it" }
+			}
 		}
 	}
 
 	internal fun fireError(t: Throwable) {
 		log.debug { "WebSocket session $id error: $t" }
-		runCatching { endpoint.onError(this, t) }
+		executeOnWorker {
+			runCatching { endpoint.onError(this, t) }.onFailure {
+				log.debug { "onError callback failed for session $id: $it" }
+			}
+		}
 	}
 
 	// ---- 发送 ----

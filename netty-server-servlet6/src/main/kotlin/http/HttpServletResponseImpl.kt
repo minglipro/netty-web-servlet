@@ -1,12 +1,14 @@
 package com.mingliqiye.web.netty.servlet.http
 
 import com.mingliqiye.web.netty.server.io.ResponseStream
+import com.mingliqiye.web.netty.server.io.Responses
 import com.mingliqiye.web.netty.servlet.session.HttpSessionImpl
 import io.netty.buffer.Unpooled
 import io.netty.channel.ChannelHandlerContext
 import io.netty.handler.codec.http.DefaultFullHttpResponse
 import io.netty.handler.codec.http.DefaultHttpResponse
 import io.netty.handler.codec.http.FullHttpResponse
+import io.netty.handler.codec.http.HttpHeaders
 import io.netty.handler.codec.http.HttpRequest
 import io.netty.handler.codec.http.HttpResponseStatus
 import io.netty.handler.codec.http.HttpUtil
@@ -99,6 +101,18 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 		}
 	}
 
+	/**
+	 * 丢弃 writer 尚未 flush 的字符编码缓冲。
+	 *
+	 * 字符先进入 [PrintWriter] 包装的 `OutputStreamWriter` 内部缓冲，直到 flush 才写入 [buffer]；
+	 * 因此清空 [buffer] 的路径必须同时作废 [writer]，否则旧字符会在响应收尾时被追加回去。
+	 * 互斥标记 [writer]/[outputStream] 一并清除，使后续 getWriter() 能基于当前 [buffer] 重建。
+	 */
+	private fun discardBufferedChars() {
+		writer = null
+		outputStream = null
+	}
+
 	override fun addCookie(cookie: Cookie) {
 		if (committed) return
 		val netty = DefaultCookie(cookie.name, cookie.value)
@@ -143,6 +157,7 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 		check(!committed) { "Response already committed" }
 		log.debug { "sendError $sc ${msg ?: ""}" }
 		buffer.reset()
+		discardBufferedChars()
 		status = sc
 		errorMessage = msg
 		error = true
@@ -152,6 +167,7 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 	/** ERROR 分发前重置：清缓冲与头部，保留 Set-Cookie 与 WWW-Authenticate，解除提交状态。 */
 	internal fun resetForError() {
 		buffer.reset()
+		discardBufferedChars()
 		val cookies = headers["Set-Cookie"]
 		val challenge = headers["WWW-Authenticate"]
 		headers.clear()
@@ -165,6 +181,7 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 	internal fun renderDefaultError() {
 		if (committed) return
 		buffer.reset()
+		discardBufferedChars()
 		contentType = "text/plain;charset=UTF-8"
 		val text = errorMessage ?: "HTTP Status $status"
 		buffer.write(text.toByteArray(Charsets.UTF_8))
@@ -176,13 +193,47 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 
 	override fun sendRedirect(location: String) = sendRedirect(location, 302, true)
 
+	/**
+	 * 相对 Location 转绝对 URL（Servlet 规范要求容器完成转换）。
+	 *
+	 * `http://`、`https://`、`//` 开头视为绝对地址原样返回；以 `/` 开头的按服务器根相对、
+	 * 其余按当前上下文路径相对拼接。默认端口（http 80 / https 443）不写端口号；
+	 * 未关联请求时无法确定 origin，原样返回。
+	 */
+	private fun toAbsoluteLocation(location: String): String {
+		if (location.startsWith("http://", true) ||
+			location.startsWith("https://", true) ||
+			location.startsWith("//")
+		) {
+			return location
+		}
+		val request = servletRequest ?: return location
+		val scheme = request.scheme
+		val builder = StringBuilder(scheme).append("://").append(request.serverName)
+		val defaultPort = if (scheme.equals("https", true)) 443 else 80
+		val port = request.serverPort
+		if (port > 0 && port != defaultPort) {
+			builder.append(':').append(port)
+		}
+		if (!location.startsWith("/")) {
+			val contextPath = request.contextPath.trimEnd('/')
+			if (contextPath.isNotEmpty()) {
+				builder.append(contextPath)
+			}
+			builder.append('/')
+		}
+		builder.append(location)
+		return builder.toString()
+	}
+
 	override fun sendRedirect(location: String, sc: Int, clearBuffer: Boolean) {
 		check(!committed) { "Response already committed" }
 		if (clearBuffer) {
 			buffer.reset()
+			discardBufferedChars()
 		}
 		status = sc
-		setHeader("Location", location)
+		setHeader("Location", toAbsoluteLocation(location))
 		committed = true
 	}
 
@@ -261,8 +312,21 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 
 	override fun getBufferSize(): Int = bufferSize
 
+	/**
+	 * 发送前为 Content-Type 补上 charset（应用只调用 setCharacterEncoding 时也要体现在响应头上）。
+	 * 已包含 `charset=`（大小写不敏感）或未设置 Content-Type 时不追加，避免重复。
+	 */
+	private fun appendCharset(target: HttpHeaders) {
+		val type = target.get("Content-Type") ?: return
+		val encoding = charset ?: defaultEncoding ?: return
+		if (type.contains("charset=", ignoreCase = true)) return
+		target.set("Content-Type", "$type;charset=$encoding")
+	}
+
 	override fun flushBuffer() {
 		if (flushing) return
+		// 已提交且尚未创建流（sendError/sendRedirect 已定稿）：不能再把响应头以 chunked 提前写上线
+		if (committed && stream == null) return
 		flushing = true
 		try {
 			writer?.flush()
@@ -276,6 +340,7 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 					head.headers().set(name, values)
 				}
 				contentType?.let { head.headers().set("Content-Type", it) }
+				appendCharset(head.headers())
 				HttpUtil.setTransferEncodingChunked(head, true)
 				stream = ResponseStream(ctx, request).also { it.start(head) }
 			}
@@ -302,6 +367,7 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 	override fun resetBuffer() {
 		check(!committed) { "Response already committed" }
 		buffer.reset()
+		discardBufferedChars()
 	}
 
 	override fun isCommitted(): Boolean = committed
@@ -309,6 +375,7 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 	override fun reset() {
 		check(!committed) { "Response already committed" }
 		buffer.reset()
+		discardBufferedChars()
 		headers.clear()
 		status = 200
 		error = false
@@ -330,6 +397,20 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 	fun toFullHttpResponse(): FullHttpResponse {
 		writer?.flush()
 		val bytes = buffer.toByteArray()
+		// 缓冲输出以实际字节数为准：应用声明的 Content-Length 不可信，否则客户端按错误长度读取（响应走私）。
+		// HEAD 响应本身没有 body，声明的长度描述的是对应 GET 的表示长度，不能按 0 覆盖。
+		val declaredLengths = headers["Content-Length"].orEmpty()
+		val headRequest = attachRequest?.method()?.name() == "HEAD"
+		val lengthMismatch = !headRequest &&
+			declaredLengths.any { it.trim().toLongOrNull() != bytes.size.toLong() }
+		if (lengthMismatch) {
+			log.warn(
+				"Declared Content-Length ${declaredLengths.joinToString(",")} does not match actual body " +
+					"${bytes.size} bytes, overriding and closing connection (status=$status)"
+			)
+			headers["Connection"] = mutableListOf("close")
+			attachCtx?.channel()?.attr(Responses.MUST_CLOSE)?.set(true)
+		}
 		val response = DefaultFullHttpResponse(
 			HttpVersion.HTTP_1_1,
 			HttpResponseStatus.valueOf(status),
@@ -339,7 +420,8 @@ internal class HttpServletResponseImpl(private val initialBufferSize: Int = 8192
 			response.headers().set(name, values)
 		}
 		contentType?.let { response.headers().set("Content-Type", it) }
-		if (!response.headers().contains("Content-Length")) {
+		appendCharset(response.headers())
+		if (lengthMismatch || !response.headers().contains("Content-Length")) {
 			response.headers().set("Content-Length", bytes.size)
 		}
 		return response

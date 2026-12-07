@@ -6,6 +6,8 @@ import com.mingliqiye.web.netty.servlet.core.ServletContainer
 import com.mingliqiye.web.netty.servlet.http.HttpServletRequestImpl
 import com.mingliqiye.web.netty.servlet.http.HttpServletResponseImpl
 import io.netty.bootstrap.Bootstrap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import io.netty.channel.ChannelHandlerContext
 import io.netty.channel.ChannelInitializer
 import io.netty.channel.MultiThreadIoEventLoopGroup
@@ -67,6 +69,14 @@ class NettyWebSocketContainer internal constructor(private val container: Servle
 	private val endpoints = ConcurrentHashMap<String, ServerEndpointConfig>()
 
 	internal val openSessions = ConcurrentHashMap.newKeySet<WebSocketSessionImpl>()
+
+	/**
+	 * 端点回调（onOpen/onMessage/onClose/onError）的执行器：把回调从 Netty 事件循环上挪走，
+	 * 避免业务阻塞把 I/O 线程占死。每个会话再用 [SerialExecutor] 串行化，保证同一连接内
+	 * 消息按到达顺序执行；底层用 `Dispatchers.IO`（可阻塞的弹性线程池），与 Servlet 处理链一致。
+	 */
+	internal val callbackExecutor: java.util.concurrent.Executor =
+		java.util.concurrent.Executor { task -> container.scope.launch(Dispatchers.IO) { task.run() } }
 
 	@Volatile
 	private var asyncSendTimeout = 30_000L
@@ -369,8 +379,9 @@ class NettyWebSocketContainer internal constructor(private val container: Servle
 		resp.markCommitted()
 		log.debug { "Upgrading ${req.requestURI} to WebSocket, endpoint=${config.endpointClass.name} subprotocol='$subprotocol' extensions=${extensions.map { it.newReponseData().name() }}" }
 		WebSockets.upgrade(req.ctx, req.nettyRequest, subprotocol.ifEmpty { null }, MAX_FRAME_PAYLOAD_LENGTH, WebSocketFrameHandler(session), extensions)
-		req.ctx.executor().execute {
-			openSessions.add(session)
+		// onOpen 与后续帧回调走同一串行执行器：既离开事件循环，又保证 onOpen 先于第一条消息。
+		openSessions.add(session)
+		session.executeOnWorker {
 			try {
 				endpoint.onOpen(session, config)
 			} catch (e: Exception) {

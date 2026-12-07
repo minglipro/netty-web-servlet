@@ -114,6 +114,73 @@ class NettyServletServerIntegrationTest {
 			}
 		}, "/upload")
 
+		server.addServlet("upload-parts", object : HttpServlet() {
+			override fun doPost(req: HttpServletRequest, resp: HttpServletResponse) {
+				val parts = req.parts
+				val field = req.getPart("field1")
+				resp.writer.write(
+					"count=${parts.size};names=${parts.map { it.name }.sorted().joinToString(",")}" +
+						";submittedFileName=${field?.submittedFileName}" +
+						";content=${field?.inputStream?.readBytes()?.toString(Charsets.UTF_8)}" +
+						";param=${req.getParameter("field1")}" +
+						// Spring 的 StandardMultipartHttpServletRequest 依赖该头判断是否为文件
+						";hasContentDisposition=${field?.getHeader("Content-Disposition")?.contains("form-data") == true}"
+				)
+			}
+		}, "/upload-parts")
+
+		// 回归：先 getParameter 再 getParts，参数不能被吞（调用顺序无关）
+		server.addServlet("param-order", object : HttpServlet() {
+			override fun doPost(req: HttpServletRequest, resp: HttpServletResponse) {
+				val param = req.getParameter("field1")
+				val parts = req.parts
+				resp.writer.write("param=$param;count=${parts.size}")
+			}
+		}, "/param-order")
+
+		// 回归：startAsync + 同步 complete，响应只能写一次
+		server.addServlet("async-complete", object : HttpServlet() {
+			override fun doGet(req: HttpServletRequest, resp: HttpServletResponse) {
+				val async = req.startAsync()
+				async.response.writer.write("async-body")
+				async.complete()
+			}
+		}, "/async-complete")
+
+		// 回归：Content-Length 与实际字节数不符时不能按错的长度发送
+		server.addServlet("bad-content-length", object : HttpServlet() {
+			override fun doGet(req: HttpServletRequest, resp: HttpServletResponse) {
+				resp.setContentLength(100)
+				resp.writer.write("abc")
+			}
+		}, "/bad-content-length")
+
+		// 回归：resetBuffer 必须丢弃 writer 里未 flush 的旧字符
+		server.addServlet("writer-reset", object : HttpServlet() {
+			override fun doGet(req: HttpServletRequest, resp: HttpServletResponse) {
+				resp.writer.write("OLD")
+				resp.resetBuffer()
+				resp.writer.write("NEW")
+			}
+		}, "/writer-reset")
+
+		// 回归：setCharacterEncoding 必须体现在响应头 Content-Type 上
+		server.addServlet("charset", object : HttpServlet() {
+			override fun doGet(req: HttpServletRequest, resp: HttpServletResponse) {
+				resp.characterEncoding = "UTF-8"
+				resp.contentType = "text/html"
+				resp.writer.write("中文")
+			}
+		}, "/charset")
+
+		// 回归：forward 的目标带 query 时不能 404，参数要可见
+		server.addServlet("forward-query", object : HttpServlet() {
+			override fun doGet(req: HttpServletRequest, resp: HttpServletResponse) {
+				// 目标是 /app/* 的 echo servlet，它会回显 q 参数
+				req.getRequestDispatcher("/app/seq?q=1").forward(req, resp)
+			}
+		}, "/forward-query")
+
 		server.addServlet("redirect", object : HttpServlet() {
 			override fun doGet(req: HttpServletRequest, resp: HttpServletResponse) {
 				resp.sendRedirect("/app/landing")
@@ -268,10 +335,33 @@ class NettyServletServerIntegrationTest {
 	}
 
 	@Test
+	fun `multipart form field is exposed as Part`() {
+		val boundary = "----QoderBoundary2"
+		val body = buildString {
+			append("--$boundary\r\n")
+			append("Content-Disposition: form-data; name=\"field1\"\r\n\r\n")
+			append("value1\r\n")
+			append("--$boundary\r\n")
+			append("Content-Disposition: form-data; name=\"file\"; filename=\"test.txt\"\r\n")
+			append("Content-Type: text/plain\r\n\r\n")
+			append("hello multipart\r\n")
+			append("--$boundary--\r\n")
+		}
+		val resp = post("/upload-parts", body, "multipart/form-data; boundary=$boundary")
+		assertEquals(200, resp.statusCode())
+		// 表单字段必须同时满足：出现在 getParts() 中、submittedFileName 为 null、getParameter 仍可取到
+		assertEquals(
+			"count=2;names=field1,file;submittedFileName=null;content=value1;param=value1;hasContentDisposition=true",
+			resp.body(),
+		)
+	}
+
+	@Test
 	fun `sendRedirect sets 302 and Location`() {
 		val resp = get("/redirect")
 		assertEquals(302, resp.statusCode())
-		assertEquals("/app/landing", resp.headers().firstValue("Location").orElse(null))
+		// 规范要求容器把相对路径转成绝对 URL
+		assertEquals("$base/app/landing", resp.headers().firstValue("Location").orElse(null))
 	}
 
 	@Test
@@ -312,5 +402,73 @@ class NettyServletServerIntegrationTest {
 			assertEquals(200, resp.statusCode())
 			assertContains(resp.body(), "q=$i")
 		}
+	}
+
+	// ===== 本次修复的回归用例 =====
+
+	@Test
+	fun `multipart parameter is available before getParts is called`() {
+		val boundary = "----QoderBoundary3"
+		val body = buildString {
+			append("--$boundary\r\n")
+			append("Content-Disposition: form-data; name=\"field1\"\r\n\r\n")
+			append("value1\r\n")
+			append("--$boundary\r\n")
+			append("Content-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n")
+			append("Content-Type: text/plain\r\n\r\n")
+			append("hi\r\n")
+			append("--$boundary--\r\n")
+		}
+		val resp = post("/param-order", body, "multipart/form-data; boundary=$boundary")
+		assertEquals(200, resp.statusCode())
+		assertEquals("param=value1;count=2", resp.body())
+	}
+
+	@Test
+	fun `async complete writes the response exactly once`() {
+		val resp = get("/async-complete")
+		assertEquals(200, resp.statusCode())
+		assertEquals("async-body", resp.body())
+		// 若发生双写，这里会读到残留数据或直接失败
+		assertEquals(200, get("/app/seq?q=after-async").statusCode())
+	}
+
+	@Test
+	fun `mismatched content length does not poison the connection`() {
+		val timeoutClient = HttpClient.newBuilder()
+			.connectTimeout(java.time.Duration.ofSeconds(5))
+			.build()
+		val resp = timeoutClient.send(
+			HttpRequest.newBuilder(URI.create("$base/bad-content-length"))
+				.timeout(java.time.Duration.ofSeconds(5))
+				.GET()
+				.build(),
+			HttpResponse.BodyHandlers.ofString(),
+		)
+		assertEquals(200, resp.statusCode())
+		assertEquals("abc", resp.body())
+		assertEquals("3", resp.headers().firstValue("Content-Length").orElse(null))
+	}
+
+	@Test
+	fun `resetBuffer discards writer buffered characters`() {
+		val resp = get("/writer-reset")
+		assertEquals(200, resp.statusCode())
+		assertEquals("NEW", resp.body())
+	}
+
+	@Test
+	fun `response charset is written into content type`() {
+		val resp = get("/charset")
+		assertEquals(200, resp.statusCode())
+		assertContains(resp.headers().firstValue("Content-Type").orElse(""), "charset=UTF-8")
+		assertEquals("中文", resp.body())
+	}
+
+	@Test
+	fun `forward target with query string keeps parameters`() {
+		val resp = get("/forward-query")
+		assertEquals(200, resp.statusCode())
+		assertContains(resp.body(), "q=1")
 	}
 }

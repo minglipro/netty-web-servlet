@@ -261,7 +261,7 @@ class SecurityIntegrationTest {
 
 		val challenged = send(HttpRequest.newBuilder(URI.create("$formBase/protected")).GET().build())
 		assertEquals(302, challenged.statusCode())
-		assertEquals("/login.html", challenged.headers().firstValue("Location").orElse(null))
+		assertEquals("$formBase/login.html", challenged.headers().firstValue("Location").orElse(null))
 
 		val login = send(
 			HttpRequest.newBuilder(URI.create("$formBase/j_security_check"))
@@ -270,7 +270,7 @@ class SecurityIntegrationTest {
 				.build()
 		)
 		assertEquals(302, login.statusCode())
-		assertEquals("/protected", login.headers().firstValue("Location").orElse(null))
+		assertEquals("$formBase/protected", login.headers().firstValue("Location").orElse(null))
 
 		val restored = send(HttpRequest.newBuilder(URI.create("$formBase/protected")).GET().build())
 		assertEquals(200, restored.statusCode())
@@ -293,7 +293,7 @@ class SecurityIntegrationTest {
 			HttpResponse.BodyHandlers.ofString()
 		)
 		assertEquals(302, login.statusCode())
-		assertEquals("/error.html", login.headers().firstValue("Location").orElse(null))
+		assertEquals("$formBase/error.html", login.headers().firstValue("Location").orElse(null))
 		assertTrue(true)
 	}
 }
