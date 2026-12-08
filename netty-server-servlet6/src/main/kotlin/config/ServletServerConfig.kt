@@ -10,12 +10,12 @@ import com.mingliqiye.web.netty.server.io.NettyIO
  * @property port 绑定端口，0 表示系统随机分配
  * @property contextPath 应用上下文路径，空串表示根上下文
  * @property queueCapacity 协程工作池队列容量与最大并发数，超出时回 503
- * @property maxRequestSize 请求体总上限（字节），超出回 413
+ * @property maxRequestSize 非 multipart 请求体总上限（字节），超出回 413
  * @property responseBufferSize 响应缓冲区大小（字节），写满自动 flush（chunked）
  * @property sessionTimeoutSeconds 会话默认不活动超时（秒）
  * @property asyncTimeoutMillis 异步请求默认超时（毫秒），0 表示不超时
  * @property multipartMaxFileSize multipart 单文件默认上限（字节），可被每 Servlet 的 MultipartConfig 覆盖
- * @property multipartMaxRequestSize multipart 请求总默认上限（字节），可被每 Servlet 的 MultipartConfig 覆盖
+ * @property multipartMaxRequestSize multipart 请求体总上限（字节），超出回 413；multipart 的流式层上限取该项
  * @property bossThreads accept 事件循环线程数
  * @property workerThreads 读写事件循环线程数，0 表示 Netty 默认（CPU 核数 x2）
  * @property bossThreadName boss 线程名前缀

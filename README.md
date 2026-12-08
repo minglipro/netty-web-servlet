@@ -17,7 +17,7 @@
 
 [![maven](https://img.shields.io/maven-metadata/v.svg?metadataUrl=https://repository.mingliqiye.com/repository/maven-releases/com/mingliqiye/web/netty/netty-server-servlet6-spring-boot-starter4/maven-metadata.xml&label=netty-server-servlet6-spring-boot-starter4)](https://repository.mingliqiye.com/#preview/browse/search/component/maven2%3Acom.mingliqiye.web.netty%3Anetty-server-servlet6-spring-boot-starter4)
 >  JDK 17+ · Kotlin 2.2.0 · Netty 4.2.19.Final · kotlinx-coroutines 1.10.2 · License Apache-2.0
-> 版本：`0.0.4` · JDK 17+ · Kotlin 2.2.0 · Netty 4.2.19.Final · kotlinx-coroutines 1.10.2 · License Apache-2.0
+> 版本：`0.0.6` · JDK 17+ · Kotlin 2.2.0 · Netty 4.2.19.Final · kotlinx-coroutines 1.10.2 · License Apache-2.0
 >
 > 变更日志见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -48,8 +48,8 @@
 | `netty-server`                               | `com.mingliqiye.web.netty:netty-server`                               | HTTP 服务器内核：双管线、协程工作池、流式 IO、背压、TLS、压缩、HTTP/2、WebSocket 升级基础设施 |
 | `netty-server-servlet6`                      | `com.mingliqiye.web.netty:netty-server-servlet6`                      | Jakarta Servlet 6.1 容器 + Jakarta WebSocket 2.2 服务端/客户端容器     |
 | `netty-server-servlet6-spring-boot-starter4` | `com.mingliqiye.web.netty:netty-server-servlet6-spring-boot-starter4` | Spring Boot 4 / Framework 7 自动配置，替代 Tomcat/Jetty/Undertow |
-| `netty-server-session-redis`                 | `com.mingliqiye.web.netty.session:netty-server-session-redis`         | 可选：基于 Lettuce 的 Redis 会话存储（跨实例共享会话）                       |
-| `netty-server-jsp`                           | `com.mingliqiye.web.netty.jsp:netty-server-jsp`                       | 可选：嵌入 Tomcat Jasper 的 JSP 编译执行引擎，经 ServiceLoader 自动挂载        |
+| `netty-server-session-redis`                 | `com.mingliqiye.web.netty:netty-server-session-redis`         | 可选：基于 Lettuce 的 Redis 会话存储（跨实例共享会话）                       |
+| `netty-server-jsp`                           | `com.mingliqiye.web.netty:netty-server-jsp`                       | 可选：嵌入 Tomcat Jasper 的 JSP 编译执行引擎，经 ServiceLoader 自动挂载        |
 
 依赖关系：`starter4 → servlet6 → netty-server`；`session-redis → servlet6`；`jsp → servlet6`。两个可选模块彼此独立，按需引入。
 
@@ -128,7 +128,7 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-webmvc:4.0.0") {
         exclude(group = "org.springframework.boot", module = "spring-boot-starter-tomcat")
     }
-    implementation("com.mingliqiye.web.netty:netty-server-servlet6-spring-boot-starter4:0.0.4")
+    implementation("com.mingliqiye.web.netty:netty-server-servlet6-spring-boot-starter4:0.0.6")
 }
 ```
 
@@ -183,7 +183,8 @@ server:
 | `handler`                             | `null`                                        | 聚合模式业务处理器                           |
 | `streamingHandler`                    | `null`                                        | 流式模式业务处理器，非 null 时优先                |
 | `queueCapacity`                       | `4096`                                        | 工作池队列容量 = 最大并发数，超出投递失败 → **503 降级** |
-| `maxRequestSize`                      | `1 MiB`                                       | 请求体上限（字节），超出 → **413**              |
+| `maxRequestSize`                      | `1 MiB`                                       | 非 multipart 请求体上限（字节），超出 → **413**    |
+| `multipartMaxRequestSize`             | `10 MiB`                                      | multipart 请求体上限（字节），流式层按 Content-Type 选用，超出 → **413** |
 | `bossThreads`                         | `1`                                           | accept 事件循环线程数                      |
 | `workerThreads`                       | `0`                                           | 读写事件循环线程数，0 = Netty 默认（CPU 核数 x2）   |
 | `bossThreadName` / `workerThreadName` | `NettyWebServerBoss` / `NettyWebServerWorker` | 线程名前缀                               |
@@ -212,7 +213,9 @@ server:
 **流式请求体（`io/RequestBody`）**
 - 事件循环 `feed()` 数据块，业务线程经 `inputStream` 阻塞读取，读到 EOF 即 body 结束
 - **autoRead 背压**：未读块数达到高水位 **16** 暂停读取，消费到低水位 **8** 恢复
-- 累计字节超过 `maxRequestSize` → `BodyTooLargeException`（容器侧映射 413），并置 `MUST_CLOSE` 标记
+- 累计字节超过上限 → `BodyTooLargeException`（容器侧映射 413），并置 `MUST_CLOSE` 标记：非 multipart 用 `maxRequestSize`，`multipart/*` 用 `multipartMaxRequestSize`
+- **失败状态粘住**：超限异常会重新入队，后续每次读取都立即失败，不会第二次阻塞在 `queue.take()`；EOF 同样重新入队
+- `channelInactive` / `exceptionCaught` 会把断连/异常传给 body，唤醒阻塞中的读线程，避免请求槽位永久泄漏
 - **Trailer fields 捕获**：`LastHttpContent.trailingHeaders()` 存入 `trailerFields`，`isFinished` 标记 body 结束（容器侧 `getTrailerFields()`/`isTrailerFieldsReady()` 据此暴露）
 - `abandon()`：业务未读完 body 时释放已排队块并恢复 autoRead **排水**，让客户端把剩余 body 发完，**keep-alive 连接得以复用**（容器在每个请求结束时自动调用）
 - `Expect: 100-continue` 自动回 100（`StreamingWebHandler`）
@@ -267,11 +270,13 @@ server:
 | `sessionTimeoutSeconds`   | `1800`               | 会话默认不活动超时（秒）                                         |
 | `asyncTimeoutMillis`      | `30000`              | 异步请求默认超时（毫秒），0 = 不超时                                 |
 | `multipartMaxFileSize`    | `1 MiB`              | multipart 单文件默认上限，可被每 Servlet 的 `MultipartConfig` 覆盖 |
-| `multipartMaxRequestSize` | `10 MiB`             | multipart 请求总默认上限，同上                                 |
+| `multipartMaxRequestSize` | `10 MiB`             | multipart 请求总上限，流式层按 Content-Type 选用；超出回 413，可被每 Servlet 的 `MultipartConfig` 收紧 |
 | `docRoot`                 | `null`               | 静态资源文档根目录（文件系统路径），非 null 自动注册 DefaultServlet 映射 `/`，并启用 getRealPath/getResourcePaths 文件系统解析 |
 | `realm`                   | `null`               | 认证域，非 null 启用容器安全（BASIC/FORM、角色约束、程序式登录）              |
 | `loginConfig`             | `null`（缺省 BASIC）     | 登录配置（认证方式/realm 名/FORM 页面）                           |
 | `sessionStore`            | `MemorySessionStore` | 会话存储 SPI，可换 `DiskSessionStore` / `RedisSessionStore`   |
+
+> 流式层在进入容器前按请求 `Content-Type` 选择上限：`multipart/*` 用 `multipartMaxRequestSize`，其余用 `maxRequestSize`；单文件上限由 fileupload2 的 `fileSizeMax`（`multipartMaxFileSize` / 每 Servlet `MultipartConfig`）独立控制。
 
 ### 2.2 路由与注册
 
@@ -538,11 +543,11 @@ server:
 | 属性                                        | 默认值                    | 说明                                            |
 |-------------------------------------------|------------------------|-----------------------------------------------|
 | `server.netty.queue-capacity`             | `4096`                 | 协程工作池队列容量 = 最大并发数，超出回 503                     |
-| `server.netty.max-request-size`           | `1048576`（1 MiB）       | 请求体总上限（字节），超出回 413                            |
+| `server.netty.max-request-size`           | `1048576`（1 MiB）       | 非 multipart 请求体总上限（字节），超出回 413                  |
 | `server.netty.response-buffer-size`       | `8192`                 | 响应缓冲区（字节），写满自动 flush 转 chunked                |
 | `server.netty.async-timeout-millis`       | `30000`                | 异步请求默认超时，0 = 不超时                              |
-| `server.netty.multipart-max-file-size`    | `1048576`              | multipart 单文件默认上限（字节）                         |
-| `server.netty.multipart-max-request-size` | `10485760`             | multipart 请求总默认上限（字节）                         |
+| `server.netty.multipart-max-file-size`    | `1048576`              | multipart 单文件默认上限（字节），fileupload2 独立校验         |
+| `server.netty.multipart-max-request-size` | `10485760`             | multipart 请求总上限（字节），流式层按 Content-Type 选用          |
 | `server.netty.boss-threads`               | `1`                    | accept 事件循环线程数                                |
 | `server.netty.worker-threads`             | `0`                    | 读写事件循环线程数，0 = Netty 默认                        |
 | `server.netty.boss-thread-name`           | `NettyWebServerBoss`   | boss 线程名前缀                                    |
@@ -550,7 +555,7 @@ server:
 | `server.netty.transport`                  | `null`（自动选择）           | 强制传输层：`IO_URING` / `EPOLL` / `KQUEUE` / `NIO` |
 | `server.netty.session-store-path`         | `null`                 | 会话磁盘持久化文件路径，非 null 启用 DiskSessionStore（停机落盘、启动恢复）；null 仅内存 |
 
-> TLS / 压缩 / HTTP/2 走 Boot **标准** `server.ssl.*` / `server.compression.*` / `server.http2.*`（不在 `server.netty.*` 下）。Spring MVC 的 multipart 上限（`spring.servlet.multipart.*`）由 Spring 自身解析链处理；容器层限额是兜底防线，两者取更严格者生效。
+> TLS / 压缩 / HTTP/2 走 Boot **标准** `server.ssl.*` / `server.compression.*` / `server.http2.*`（不在 `server.netty.*` 下）。Spring MVC 的 multipart 上限（`spring.servlet.multipart.*`）由 Spring 解析链控制；容器流式层先用 `server.netty.multipart-max-request-size` 拦一次，两者取更严格者生效，建议按业务需要把两边配置对齐。
 
 ### 3.4 Spring WebSocket 示例
 
@@ -576,7 +581,7 @@ class WebSocketConfig : WebSocketConfigurer {
 
 ```kotlin
 dependencies {
-    implementation("com.mingliqiye.web.netty.session:netty-server-session-redis:0.0.4")
+    implementation("com.mingliqiye.web.netty:netty-server-session-redis:0.0.6")
 }
 ```
 
@@ -602,7 +607,7 @@ fun sessionStore(): SessionStore = RedisSessionStore("redis://127.0.0.1:6379")
 
 ```kotlin
 dependencies {
-    implementation("com.mingliqiye.web.netty.jsp:netty-server-jsp:0.0.4")
+    implementation("com.mingliqiye.web.netty:netty-server-jsp:0.0.6")
 }
 ```
 
@@ -623,13 +628,14 @@ server.startServer()
 
 ## 测试
 
-共 **141 个自动化测试**（JUnit 5），全部基于真实端口绑定 + JDK HttpClient / JDK WebSocket 客户端端到端验证，**0 失败 / 0 错误 / 0 跳过**：
+共 **152 个自动化测试**（JUnit 5），全部基于真实端口绑定 + JDK HttpClient / JDK WebSocket 客户端端到端验证，**0 失败 / 0 错误 / 0 跳过**：
 
 | 模块             | 测试类                                        | 数量 | 覆盖                                                                                                                              |
 |----------------|--------------------------------------------|----|---------------------------------------------------------------------------------------------------------------------------------|
 | netty-server   | `NettyServerConfigTest` / `WebHandlerTest` | 4  | 配置默认值、聚合管线行为                                                                                                                    |
-| servlet6       | `NettyServletServerIntegrationTest`        | 15 | 路由/参数/表单/会话/异步/分发/Filter 顺序/超时/Cookie/优雅停机等                                                                                     |
+| servlet6       | `NettyServletServerIntegrationTest`        | 22 | 路由/参数/表单/会话/异步/分发/Filter 顺序/超时/Cookie/优雅停机等                                                                                     |
 | servlet6       | `ServletSpecIntegrationTest`               | 11 | ERROR 分发与错误页、DispatcherTypes、isMatchAfter、监听器事件、changeSessionId、HttpServletMapping、每 Servlet multipart 限额、loadOnStartup 等规范缺口回归 |
+| servlet6       | `MultipartLimitIntegrationTest`            | 3  | 超限非 multipart 快速 413、multipart 独立上限成功上传、客户端断连唤醒与请求槽位释放                                    |
 | servlet6       | `StreamingBodyIntegrationTest`             | 7  | 流式上传、背压、abandon 排水复用连接、413、100-continue                                                                                         |
 | servlet6       | `ResponseStreamingIntegrationTest`         | 5  | flushBuffer 转 chunked、流式下载、缓冲边界                                                                                                 |
 | servlet6       | `StaticResourceIntegrationTest`            | 15 | DefaultServlet 欢迎文件/目录列表/MIME/Range 206·416/304/HEAD/越界 400/getRealPath/getResourcePaths/类路径资源                                  |
@@ -642,7 +648,7 @@ server.startServer()
 | servlet6       | `Http2TlsIntegrationTest`                  | 2  | TLS ALPN h2、HTTP/1.1 over TLS 回退                                                                                                |
 | servlet6       | `WebSocketIntegrationTest`                 | 9  | 文本/二进制回显、子协议协商、分片重组、ping/pong、@ServerEndpoint+@PathParam、服务端主动关闭、客户端关闭回调、超大消息 1009、非升级请求 404                                    |
 | servlet6       | `WebSocketDeflateIntegrationTest`          | 5  | permessage-deflate 协商、压缩帧往返、getInstalledExtensions                                                                               |
-| servlet6       | `WebSocketClientIntegrationTest`           | 6  | connectToServer 四形态、@ClientEndpoint、ws/wss、客户端收发与关闭                                                                              |
+| servlet6       | `WebSocketClientIntegrationTest`           | 7  | connectToServer 四形态、@ClientEndpoint、ws/wss、客户端收发与关闭                                                                              |
 | starter4       | `NettyServletWebServerFactoryTest`         | 3  | 工厂属性注入、错误页、随机端口                                                                                                                 |
 | starter4       | `SpringBootMvcIntegrationTest`             | 6  | @SpringBootTest 端到端 MVC、参数绑定、错误页、会话、优雅停机                                                                                        |
 | starter4       | `SpringBootWebSocketStartupTest`           | 2  | @EnableWebSocket 启动 + 真实 WS 回显，**含 Filter 包装 request/response 的升级回归**                                                           |
@@ -678,7 +684,7 @@ gradle :netty-server-jsp:test
 
 ## 构建与发布
 
-环境：JDK 17+（toolchain 自动匹配）、Gradle（开发使用 9.8.1）。
+环境：JDK 17+（toolchain 自动匹配）、Gradle（开发使用 9.9.1）。
 
 ```bash
 gradle build                 # 编译 + 测试 + 全部产物 jar

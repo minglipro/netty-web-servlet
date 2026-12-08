@@ -25,6 +25,7 @@ import io.netty.handler.codec.http.LastHttpContent
 class StreamingWebHandler(
 	private val pool: CoroutineWorkerPool<StreamingTask>,
 	private val maxRequestSize: Int,
+	private val multipartMaxRequestSize: Long = 10L * 1024 * 1024,
 ) : SimpleChannelInboundHandler<Any>() {
 	companion object {
 		private val log = Loggers.getLogger<StreamingWebHandler>()
@@ -38,7 +39,10 @@ class StreamingWebHandler(
 				if (HttpUtil.is100ContinueExpected(msg)) {
 					ctx.writeAndFlush(DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE))
 				}
-				val newBody = RequestBody(maxRequestSize.toLong(), ctx)
+				val contentType = msg.headers().get(HttpHeaderNames.CONTENT_TYPE)
+				val isMultipart = contentType?.startsWith("multipart/", ignoreCase = true) == true
+				val limit = if (isMultipart) multipartMaxRequestSize else maxRequestSize.toLong()
+				val newBody = RequestBody(limit, ctx)
 				body = newBody
 				log.debug { "Streaming dispatch ${msg.method()} ${msg.uri()} to worker pool" }
 				if (!pool.submit(BusinessTask(ctx, StreamingTask(msg, newBody), msg))) {
@@ -70,8 +74,16 @@ class StreamingWebHandler(
 		}
 	}
 
+	override fun channelInactive(ctx: ChannelHandlerContext) {
+		// 客户端断开时唤醒所有阻塞读取的线程，避免线程/请求槽位永久泄漏
+		body?.fail(java.nio.channels.ClosedChannelException())
+		body = null
+		super.channelInactive(ctx)
+	}
+
 	override fun exceptionCaught(ctx: ChannelHandlerContext, cause: Throwable) {
 		log.debug { "Streaming pipeline exception, closing channel ${ctx.channel()}: $cause" }
+		body?.fail(cause)
 		ctx.close()
 	}
 }

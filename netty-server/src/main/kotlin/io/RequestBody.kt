@@ -101,8 +101,8 @@ class RequestBody internal constructor(
 		if (paused.compareAndSet(true, false)) {
 			ctx.executor().execute { ctx.channel().config().isAutoRead = true }
 		}
-		// 唤醒可能仍在阻塞读取的线程，使其读到 EOF
-		if (failure == null) queue.add(EOF)
+		// 唤醒可能仍在阻塞读取的线程：失败状态重新入队（粘住），否则 EOF
+		queue.add(failure ?: EOF)
 	}
 
 	/** 阻塞式请求体输入流，读到 EOF 表示 body 结束；body 失败时抛 [IOException]。 */
@@ -123,6 +123,10 @@ class RequestBody internal constructor(
 		override fun available(): Int = current?.readableBytes() ?: 0
 	}
 
+	/**
+	 * 取下一块可读数据；队列为空时阻塞等待。
+	 * EOF 与异常都会重新入队粘住，保证后续每次读取都得到相同结果，不会永久阻塞在 take()。
+	 */
 	private fun nextBuffer(): ByteBuf? {
 		while (true) {
 			val cur = current
@@ -131,6 +135,10 @@ class RequestBody internal constructor(
 				cur.release()
 				current = null
 			}
+			// 失败状态粘住：队列已空时直接失败，避免第二次读取永久阻塞在 take()
+			failure?.let { cause ->
+				if (queue.isEmpty()) throw IOException("Request body read failed", cause)
+			}
 			val item = queue.take()
 			when {
 				item === EOF -> {
@@ -138,7 +146,12 @@ class RequestBody internal constructor(
 					return null
 				}
 
-				item is Throwable -> throw IOException("Request body read failed", item)
+				item is Throwable -> {
+					// 异常也粘住：后续每次 read 都立即失败，而不是只失败一次
+					queue.add(item)
+					throw IOException("Request body read failed", item)
+				}
+
 				item is ByteBuf -> {
 					current = item
 					if (pending.decrementAndGet() <= LOW_WATERMARK && paused.compareAndSet(true, false)) {

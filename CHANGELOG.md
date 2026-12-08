@@ -4,6 +4,27 @@
 
 ---
 
+## [0.0.6] - 2026-12-08
+
+本版本修复 multipart 上传超过流式请求体上限（默认 1 MB）后请求永久挂死的问题，并补齐 multipart 独立上限与客户端断连唤醒。全仓 **152 个自动化测试全绿**（5 模块，0 失败 / 0 跳过），**无破坏性 API 变更**。
+
+### 修复
+
+- **请求体超限后永久挂死**：`RequestBody.fail()` 之前只向阻塞队列投递**一次**异常，消费方第二次读取（fileupload2 在 `ItemInputStream.close()` 里二次读取以跳到 boundary）就永久阻塞在 `queue.take()`；客户端不再发送数据，`finish()` / `abandon()` 也不会触发，线程、请求槽位与连接永久泄漏。现在失败状态粘住：异常重新入队，后续每次读取都立即抛出 `IOException(cause=BodyTooLargeException)`；队列被 `abandon()` 清空后由 `failure` 标志兜底，不再进入阻塞 `take()`。超限请求现在快速返回 **413** 并释放资源，`abandon()` 也会重新入队失败/EOF 唤醒仍在阻塞的读线程。
+- **multipart 请求上限未生效**：`ServletServerConfig.multipartMaxRequestSize`（默认 10 MiB）之前只在 fileupload2 的 Servlet `MultipartConfig` 生效，而流式层对所有请求一律使用 `maxRequestSize`（默认 1 MiB），导致 1 MiB 以上的 multipart 请求在进入解析前就被拒绝/挂死。现在流式管线按请求 `Content-Type` 选择上限：`multipart/*` 用 `multipartMaxRequestSize`，其余仍用 `maxRequestSize`；`NettyServerConfig` 新增 `multipartMaxRequestSize` 并贯通 `NettyServletServer` 与 Spring Boot starter。单文件上限仍由 fileupload2 的 `fileSizeMax`（`multipartMaxFileSize` / 每 Servlet `MultipartConfig`）独立控制。
+- **客户端传一半断开不唤醒读线程**：`StreamingWebHandler` 新增 `channelInactive`，并在 `exceptionCaught` 中把异常传给 `RequestBody.fail(...)`；客户端中断连接时，阻塞中的 body 读取立即失败，请求槽位及时释放，不再永久占用线程。
+
+### 变更
+
+- `NettyServerConfig` 新增 `multipartMaxRequestSize: Long = 10 MiB`；`maxRequestSize` 语义收窄为“非 multipart 请求体上限”。
+- 新增回归用例 `MultipartLimitIntegrationTest`（3 条）：超限非 multipart 快速 413、2 MB multipart 在 64 KB `maxRequestSize` 下仍成功、客户端半途断开后请求槽位 5 s 内释放且服务可用。全仓 **152 个测试**全绿。
+- 文档：README 更新配置表、流式请求体说明、测试统计与版本坐标。
+
+### 说明
+
+- 客户端半开连接下的**读取超时**（修复方案 P2 的建议项）未在本版本实现，避免给慢速上传引入误杀；正常断连唤醒已覆盖。
+- P3（解析 multipart 时不在持锁状态下做网络 IO）未改动，`getParameter` / `getParts` 的并发语义保持现状。
+
 ## [0.0.5] - 2026-12-07
 
 本轮集中修复 Servlet / WebSocket 容器的协议一致性与线程模型问题：multipart 表单字段与 `Part` 语义、异步完成与超时、响应头与缓冲重置、路由优先级、WebSocket 回调线程。全仓 **149 个自动化测试全绿**（5 模块，0 失败 / 0 跳过），**无破坏性 API 变更**。
@@ -133,6 +154,8 @@
 - **Jakarta WebSocket 2.2 服务端容器**：原生 `@ServerEndpoint`（路径模板 + `@PathParam`）与 Spring `@EnableWebSocket` 两条升级路径、编解码器、分片重组、ping/pong、Close 状态机、空闲检查。
 - **Spring Boot 4 / Framework 7 嵌入式服务器 Starter**：替代 Tomcat/Jetty/Undertow，标准 `server.*` 属性、ServletContextInitializer 全量应用、错误页注册、优雅停机、`server.netty.*` 旋钮。
 
+[0.0.6]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.6
+[0.0.5]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.5
 [0.0.4]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.4
 [0.0.3]: https://github.com/minglipro/netty-web-servlet/compare/0.0.2...0.0.4
 [0.0.2]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.2

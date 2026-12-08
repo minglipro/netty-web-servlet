@@ -16,7 +16,7 @@ import com.mingliqiye.web.netty.server.io.NettyIO
  * @property handler 聚合模式业务处理器
  * @property streamingHandler 流式模式业务处理器，非 null 时优先
  * @property queueCapacity 协程工作池队列容量与最大并发数，超出时投递失败（503 降级）
- * @property maxRequestSize 聚合模式请求体上限（字节），超出回 413
+ * @property maxRequestSize 非 multipart 请求体上限（字节），超出回 413
  * @property bossThreads accept 事件循环线程数
  * @property workerThreads 读写事件循环线程数，0 表示 Netty 默认（CPU 核数 x2）
  * @property bossThreadName boss 线程名前缀
@@ -34,6 +34,12 @@ data class NettyServerConfig(
 	val streamingHandler: StreamingRequestHandler? = null,
 	val queueCapacity: Int = 4096,
 	val maxRequestSize: Int = 1024 * 1024,
+
+	/**
+	 * multipart 请求体总上限（字节），超出回 413。
+	 * 流式管线按请求 Content-Type 在 [maxRequestSize] 与该项之间选择。
+	 */
+	val multipartMaxRequestSize: Long = 10L * 1024 * 1024,
 	val bossThreads: Int = 1,
 	val workerThreads: Int = 0,
 	val bossThreadName: String = "NettyWebServerBoss",

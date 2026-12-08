@@ -174,7 +174,7 @@ open class NettyWebServer internal constructor(
 	private fun addHttp1BusinessHandlers(pipeline: io.netty.channel.ChannelPipeline) {
 		config.compression?.let { pipeline.addLast(com.mingliqiye.web.netty.server.handler.ConfigurableCompressor(it)) }
 		if (streamPool != null) {
-			pipeline.addLast(StreamingWebHandler(streamPool, config.maxRequestSize))
+			pipeline.addLast(StreamingWebHandler(streamPool, config.maxRequestSize, config.multipartMaxRequestSize))
 		} else {
 			pipeline.addLast(HttpObjectAggregator(config.maxRequestSize))
 			pipeline.addLast(WebHandler(fullPool!!))

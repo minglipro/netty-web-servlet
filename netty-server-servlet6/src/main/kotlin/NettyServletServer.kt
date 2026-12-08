@@ -41,6 +41,7 @@ class NettyServletServer(config: ServletServerConfig = ServletServerConfig()) {
 				port = config.port,
 				queueCapacity = config.queueCapacity,
 				maxRequestSize = config.maxRequestSize,
+				multipartMaxRequestSize = config.multipartMaxRequestSize,
 				bossThreads = config.bossThreads,
 				workerThreads = config.workerThreads,
 				bossThreadName = config.bossThreadName,
