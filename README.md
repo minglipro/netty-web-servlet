@@ -17,7 +17,7 @@
 
 [![maven](https://img.shields.io/maven-metadata/v.svg?metadataUrl=https://repository.mingliqiye.com/repository/maven-releases/com/mingliqiye/web/netty/netty-server-servlet6-spring-boot-starter4/maven-metadata.xml&label=netty-server-servlet6-spring-boot-starter4)](https://repository.mingliqiye.com/#preview/browse/search/component/maven2%3Acom.mingliqiye.web.netty%3Anetty-server-servlet6-spring-boot-starter4)
 >  JDK 17+ · Kotlin 2.2.0 · Netty 4.2.19.Final · kotlinx-coroutines 1.10.2 · License Apache-2.0
-> 版本：`0.0.6` · JDK 17+ · Kotlin 2.2.0 · Netty 4.2.19.Final · kotlinx-coroutines 1.10.2 · License Apache-2.0
+> 版本：`0.0.7` · JDK 17+ · Kotlin 2.2.0 · Netty 4.2.19.Final · kotlinx-coroutines 1.10.2 · License Apache-2.0
 >
 > 变更日志见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -128,7 +128,7 @@ dependencies {
     implementation("org.springframework.boot:spring-boot-starter-webmvc:4.0.0") {
         exclude(group = "org.springframework.boot", module = "spring-boot-starter-tomcat")
     }
-    implementation("com.mingliqiye.web.netty:netty-server-servlet6-spring-boot-starter4:0.0.6")
+    implementation("com.mingliqiye.web.netty:netty-server-servlet6-spring-boot-starter4:0.0.7")
 }
 ```
 
@@ -556,6 +556,8 @@ server:
 | `server.netty.session-store-path`         | `null`                 | 会话磁盘持久化文件路径，非 null 启用 DiskSessionStore（停机落盘、启动恢复）；null 仅内存 |
 
 > TLS / 压缩 / HTTP/2 走 Boot **标准** `server.ssl.*` / `server.compression.*` / `server.http2.*`（不在 `server.netty.*` 下）。Spring MVC 的 multipart 上限（`spring.servlet.multipart.*`）由 Spring 解析链控制；容器流式层先用 `server.netty.multipart-max-request-size` 拦一次，两者取更严格者生效，建议按业务需要把两边配置对齐。
+>
+> 上述属性随 starter 发布 `META-INF/spring-configuration-metadata.json`（由 `spring-boot-configuration-processor` + kapt 生成，并合并 `additional-spring-configuration-metadata.json`），IDEA 等 IDE 可直接补全 `server.netty.*`、显示默认值与中文描述；`server.netty.transport` 提供 `IO_URING` / `EPOLL` / `KQUEUE` / `NIO` 枚举提示。
 
 ### 3.4 Spring WebSocket 示例
 
@@ -581,7 +583,7 @@ class WebSocketConfig : WebSocketConfigurer {
 
 ```kotlin
 dependencies {
-    implementation("com.mingliqiye.web.netty:netty-server-session-redis:0.0.6")
+    implementation("com.mingliqiye.web.netty:netty-server-session-redis:0.0.7")
 }
 ```
 
@@ -607,7 +609,7 @@ fun sessionStore(): SessionStore = RedisSessionStore("redis://127.0.0.1:6379")
 
 ```kotlin
 dependencies {
-    implementation("com.mingliqiye.web.netty:netty-server-jsp:0.0.6")
+    implementation("com.mingliqiye.web.netty:netty-server-jsp:0.0.7")
 }
 ```
 
@@ -628,7 +630,7 @@ server.startServer()
 
 ## 测试
 
-共 **152 个自动化测试**（JUnit 5），全部基于真实端口绑定 + JDK HttpClient / JDK WebSocket 客户端端到端验证，**0 失败 / 0 错误 / 0 跳过**：
+共 **153 个自动化测试**（JUnit 5），全部基于真实端口绑定 + JDK HttpClient / JDK WebSocket 客户端端到端验证，**0 失败 / 0 错误 / 0 跳过**：
 
 | 模块             | 测试类                                        | 数量 | 覆盖                                                                                                                              |
 |----------------|--------------------------------------------|----|---------------------------------------------------------------------------------------------------------------------------------|
@@ -650,6 +652,7 @@ server.startServer()
 | servlet6       | `WebSocketDeflateIntegrationTest`          | 5  | permessage-deflate 协商、压缩帧往返、getInstalledExtensions                                                                               |
 | servlet6       | `WebSocketClientIntegrationTest`           | 7  | connectToServer 四形态、@ClientEndpoint、ws/wss、客户端收发与关闭                                                                              |
 | starter4       | `NettyServletWebServerFactoryTest`         | 3  | 工厂属性注入、错误页、随机端口                                                                                                                 |
+| starter4       | `ConfigurationMetadataTest`                | 1  | 校验 starter jar 内配置元数据包含 `server.netty.*` 属性、默认值、描述与传输层枚举提示                                                              |
 | starter4       | `SpringBootMvcIntegrationTest`             | 6  | @SpringBootTest 端到端 MVC、参数绑定、错误页、会话、优雅停机                                                                                        |
 | starter4       | `SpringBootWebSocketStartupTest`           | 2  | @EnableWebSocket 启动 + 真实 WS 回显，**含 Filter 包装 request/response 的升级回归**                                                           |
 | starter4       | `SpringBootSslIntegrationTest`             | 1  | server.ssl.* keystore → HTTPS 端到端                                                                                              |

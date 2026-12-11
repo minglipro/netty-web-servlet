@@ -4,6 +4,22 @@
 
 ---
 
+## [0.0.7] - 2026-12-11
+
+本版本为 Spring Boot starter 补齐 `server.netty.*` 的配置元数据：IDE 可直接补全属性、显示默认值与中文描述，并提示 `server.netty.transport` 的枚举值。全仓 **153 个自动化测试全绿**（5 模块，0 失败 / 0 跳过），**无破坏性 API 变更**。
+
+### 新增
+
+- starter 接入 `spring-boot-configuration-processor`（kotlin-kapt），构建期生成 `META-INF/spring-configuration-metadata.json`。
+- 新增 `META-INF/additional-spring-configuration-metadata.json`：为 13 个 `server.netty.*` 配置项补充中文 `description` 与 `defaultValue`，并为 `server.netty.transport` 提供 `IO_URING` / `EPOLL` / `KQUEUE` / `NIO` 的枚举值提示。
+- 新增 `ConfigurationMetadataTest` 回归用例，校验打包进 starter 的元数据包含上述属性、默认值、描述与提示。
+
+### 变更
+
+- starter 构建新增 `kotlin("kapt")` 与配置处理器依赖（`kapt` scope，不进入运行时依赖）。
+- starter 测试 classpath 显式包含 kapt 生成元数据目录 `build/tmp/kapt3/classes/main`（仅测试用）。
+- 文档：README 3.3 补充 IDE 提示说明，更新测试统计与 0.0.7 版本坐标。
+
 ## [0.0.6] - 2026-12-08
 
 本版本修复 multipart 上传超过流式请求体上限（默认 1 MB）后请求永久挂死的问题，并补齐 multipart 独立上限与客户端断连唤醒。全仓 **152 个自动化测试全绿**（5 模块，0 失败 / 0 跳过），**无破坏性 API 变更**。
@@ -154,6 +170,7 @@
 - **Jakarta WebSocket 2.2 服务端容器**：原生 `@ServerEndpoint`（路径模板 + `@PathParam`）与 Spring `@EnableWebSocket` 两条升级路径、编解码器、分片重组、ping/pong、Close 状态机、空闲检查。
 - **Spring Boot 4 / Framework 7 嵌入式服务器 Starter**：替代 Tomcat/Jetty/Undertow，标准 `server.*` 属性、ServletContextInitializer 全量应用、错误页注册、优雅停机、`server.netty.*` 旋钮。
 
+[0.0.7]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.7
 [0.0.6]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.6
 [0.0.5]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.5
 [0.0.4]: https://github.com/minglipro/netty-web-servlet/releases/tag/0.0.4

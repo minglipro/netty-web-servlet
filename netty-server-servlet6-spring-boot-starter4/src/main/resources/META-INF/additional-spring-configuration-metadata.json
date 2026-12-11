@@ -1,0 +1,110 @@
+{
+  "groups": [
+    {
+      "name": "server.netty",
+      "type": "com.mingliqiye.web.netty.spring4.NettyServerProperties",
+      "sourceType": "com.mingliqiye.web.netty.spring4.NettyServerProperties",
+      "description": "Netty Servlet 容器专属配置：替代 Tomcat/Jetty/Undertow 的 Netty 容器行为、请求体上限、线程与传输层设置。"
+    }
+  ],
+  "properties": [
+    {
+      "name": "server.netty.server-name",
+      "type": "java.lang.String",
+      "description": "服务器名，用于日志与线程命名；未配置时按类名与哈希自动生成。"
+    },
+    {
+      "name": "server.netty.queue-capacity",
+      "type": "java.lang.Integer",
+      "description": "协程工作池队列容量与最大并发数，队列满时直接回 503。",
+      "defaultValue": 4096
+    },
+    {
+      "name": "server.netty.max-request-size",
+      "type": "java.lang.Integer",
+      "description": "非 multipart 请求体总上限（字节），超出回 413。",
+      "defaultValue": 1048576
+    },
+    {
+      "name": "server.netty.response-buffer-size",
+      "type": "java.lang.Integer",
+      "description": "响应缓冲区大小（字节），写满自动 flush 并转为 chunked。",
+      "defaultValue": 8192
+    },
+    {
+      "name": "server.netty.async-timeout-millis",
+      "type": "java.lang.Long",
+      "description": "异步请求默认超时（毫秒），0 表示不超时。",
+      "defaultValue": 30000
+    },
+    {
+      "name": "server.netty.multipart-max-file-size",
+      "type": "java.lang.Long",
+      "description": "multipart 单文件默认上限（字节），可被每个 Servlet 的 MultipartConfig 覆盖。",
+      "defaultValue": 1048576
+    },
+    {
+      "name": "server.netty.multipart-max-request-size",
+      "type": "java.lang.Long",
+      "description": "multipart 请求总上限（字节），流式层按 Content-Type 选用；超出回 413。",
+      "defaultValue": 10485760
+    },
+    {
+      "name": "server.netty.boss-threads",
+      "type": "java.lang.Integer",
+      "description": "accept 事件循环线程数。",
+      "defaultValue": 1
+    },
+    {
+      "name": "server.netty.worker-threads",
+      "type": "java.lang.Integer",
+      "description": "读写事件循环线程数，0 表示 Netty 默认（CPU 核数 x2）。",
+      "defaultValue": 0
+    },
+    {
+      "name": "server.netty.boss-thread-name",
+      "type": "java.lang.String",
+      "description": "boss 线程名前缀。",
+      "defaultValue": "NettyWebServerBoss"
+    },
+    {
+      "name": "server.netty.worker-thread-name",
+      "type": "java.lang.String",
+      "description": "worker 线程名前缀。",
+      "defaultValue": "NettyWebServerWorker"
+    },
+    {
+      "name": "server.netty.transport",
+      "type": "com.mingliqiye.web.netty.server.io.NettyIO",
+      "description": "强制传输层实现；未配置时按平台自动选择最优（IO_URING > EPOLL > KQUEUE > NIO）。"
+    },
+    {
+      "name": "server.netty.session-store-path",
+      "type": "java.lang.String",
+      "description": "会话磁盘持久化文件路径；非 null 时启用 DiskSessionStore（停机落盘、启动恢复），null 时仅存内存。"
+    }
+  ],
+  "hints": [
+    {
+      "name": "server.netty.transport",
+      "values": [
+        {
+          "value": "IO_URING",
+          "description": "Linux io_uring，性能最佳，需要内核与权限支持。"
+        },
+        {
+          "value": "EPOLL",
+          "description": "Linux epoll 事件循环。"
+        },
+        {
+          "value": "KQUEUE",
+          "description": "macOS / BSD kqueue 事件循环。"
+        },
+        {
+          "value": "NIO",
+          "description": "跨平台 NIO 兜底实现。"
+        }
+      ]
+    }
+  ]
+}
